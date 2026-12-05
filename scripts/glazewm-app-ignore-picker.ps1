@@ -286,9 +286,14 @@ public class Win32WindowEnum {
                     <TextBlock Text="استثناء البرامج من مدير النوافذ" Foreground="#F5F5F5" FontSize="13.5" FontWeight="SemiBold"/>
                     <TextBlock x:Name="SubtitleText" Text="حدد البرامج التي لا تريد تقسيم نوافذها" Foreground="#9E9E9E" FontSize="11" Margin="0,2,0,0"/>
                 </StackPanel>
-                <Border Grid.Column="1" Background="#222222" BorderBrush="#333333" BorderThickness="1" Padding="7,3" VerticalAlignment="Center">
-                    <TextBlock x:Name="CountBadge" Text="0 مستثنى" Foreground="#E0E0E0" FontSize="11" FlowDirection="RightToLeft"/>
-                </Border>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="#222222" BorderBrush="#333333" BorderThickness="1" Padding="7,3" VerticalAlignment="Center" Margin="0,0,6,0">
+                        <TextBlock x:Name="CountBadge" Text="0 مستثنى" Foreground="#E0E0E0" FontSize="11" FlowDirection="RightToLeft"/>
+                    </Border>
+                    <Button x:Name="CloseHeaderBtn" Content="✕" Width="24" Height="24"
+                            Background="#1E1E1E" Foreground="#BDBDBD" BorderBrush="#333333" BorderThickness="1"
+                            FontSize="11" Cursor="Hand" VerticalAlignment="Center"/>
+                </StackPanel>
             </Grid>
         </Border>
 
@@ -400,6 +405,7 @@ public class Win32WindowEnum {
     $searchPlaceholder = $window.FindName('SearchPlaceholder')
     $appListBox = $window.FindName('AppListBox')
     $countBadge = $window.FindName('CountBadge')
+    $closeHeaderBtn = $window.FindName('CloseHeaderBtn')
     $browseBtn = $window.FindName('BrowseBtn')
     $cancelBtn = $window.FindName('CancelBtn')
     $saveBtn = $window.FindName('SaveBtn')
@@ -471,6 +477,7 @@ public class Win32WindowEnum {
     })
 
     $cancelBtn.Add_Click({ $window.Close() })
+    $closeHeaderBtn.Add_Click({ $window.Close() })
 
     $saveBtn.Add_Click({
         $selected = @($allItems | Where-Object { $_.IsIgnored } | ForEach-Object { $_.ProcessName })
@@ -480,12 +487,6 @@ public class Win32WindowEnum {
 
     $window.Add_KeyDown({
         if ($_.Key -eq [System.Windows.Input.Key]::Escape) {
-            $window.Close()
-        }
-    })
-
-    $window.Add_Deactivated({
-        if (-not $script:isBrowsingFile) {
             $window.Close()
         }
     })
