@@ -486,37 +486,38 @@ public class Win32PickerHelper {
     }
     & $updateCount
 
-    # Sync checkbox state across workspaces for the same ProcessName
+    # Sync checkbox state across workspaces for the same ProcessName (deferred to avoid re-entrancy)
+    $syncProcessCheck = {
+        param($sourceItem, [bool]$isChecked)
+        if (-not $sourceItem -or [string]::IsNullOrEmpty($sourceItem.ProcessName)) { return }
+        $changedOthers = $false
+        foreach ($other in $allItems) {
+            if (-not $other.IsHeader -and ($other -ne $sourceItem) -and ($other.ProcessName -ieq $sourceItem.ProcessName)) {
+                $other.IsIgnored = $isChecked
+                $changedOthers = $true
+            }
+        }
+        if ($changedOthers) {
+            $window.Dispatcher.BeginInvoke(
+                [Action]{ $view.Refresh() },
+                [System.Windows.Threading.DispatcherPriority]::Background
+            ) | Out-Null
+        }
+        & $updateCount
+    }
+
     $appListBox.AddHandler(
         [System.Windows.Controls.Primitives.ToggleButton]::CheckedEvent,
         [System.Windows.RoutedEventHandler]{
             param($sender, $e)
-            $item = $e.OriginalSource.DataContext
-            if ($item -and $item.ProcessName) {
-                foreach ($other in $allItems) {
-                    if (-not $other.IsHeader -and $other.ProcessName -ieq $item.ProcessName) {
-                        $other.IsIgnored = $true
-                    }
-                }
-                $view.Refresh()
-            }
-            & $updateCount
+            & $syncProcessCheck $e.OriginalSource.DataContext $true
         }
     )
     $appListBox.AddHandler(
         [System.Windows.Controls.Primitives.ToggleButton]::UncheckedEvent,
         [System.Windows.RoutedEventHandler]{
             param($sender, $e)
-            $item = $e.OriginalSource.DataContext
-            if ($item -and $item.ProcessName) {
-                foreach ($other in $allItems) {
-                    if (-not $other.IsHeader -and $other.ProcessName -ieq $item.ProcessName) {
-                        $other.IsIgnored = $false
-                    }
-                }
-                $view.Refresh()
-            }
-            & $updateCount
+            & $syncProcessCheck $e.OriginalSource.DataContext $false
         }
     )
 
@@ -530,28 +531,33 @@ public class Win32PickerHelper {
     })
 
     $browseBtn.Add_Click({
-        $dlg = New-Object System.Windows.Forms.OpenFileDialog
-        $dlg.Title = 'اختر ملف البرنامج (.exe)'
-        $dlg.Filter = 'Executable Files (*.exe)|*.exe'
-        $dlg.InitialDirectory = $env:ProgramFiles
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $procName = [System.IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
-            $existing = @($allItems | Where-Object { -not $_.IsHeader -and $_.ProcessName -ieq $procName })
-            if ($existing.Count -gt 0) {
-                foreach ($ex in $existing) { $ex.IsIgnored = $true }
-            } else {
-                $allItems.Add([PSCustomObject]@{
-                    IsHeader       = $false
-                    WorkspaceLabel = 'مضاف يدوياً'
-                    ProcessName    = $procName
-                    Description    = $dlg.FileName
-                    IsIgnored      = $true
-                })
+        $window.Topmost = $false
+        try {
+            $dlg = New-Object Microsoft.Win32.OpenFileDialog
+            $dlg.Title = 'Open'
+            $dlg.Filter = 'Executable Files (*.exe)|*.exe'
+            $dlg.InitialDirectory = $env:ProgramFiles
+            if ($dlg.ShowDialog($window) -eq $true) {
+                $procName = [System.IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
+                $existing = @($allItems | Where-Object { -not $_.IsHeader -and $_.ProcessName -ieq $procName })
+                if ($existing.Count -gt 0) {
+                    foreach ($ex in $existing) { $ex.IsIgnored = $true }
+                } else {
+                    $allItems.Add([PSCustomObject]@{
+                        IsHeader       = $false
+                        WorkspaceLabel = 'مضاف يدوياً'
+                        ProcessName    = $procName
+                        Description    = $dlg.FileName
+                        IsIgnored      = $true
+                    })
+                }
+                $view.Refresh()
+                & $updateCount
             }
-            $view.Refresh()
-            & $updateCount
+        } finally {
+            $window.Topmost = $true
+            $window.Activate() | Out-Null
         }
-        $window.Activate() | Out-Null
     })
 
     $cancelBtn.Add_Click({ $window.Close() })
