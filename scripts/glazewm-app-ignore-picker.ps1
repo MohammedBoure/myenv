@@ -30,7 +30,7 @@ function Get-IgnoredAppsFromConfig {
     param([string]$Path)
 
     $ignored = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
-    if (-not (Test-Path $Path)) { return $ignored }
+    if (-not (Test-Path $Path)) { return ,$ignored }
 
     $lines = [System.IO.File]::ReadAllLines($Path, $utf8NoBom)
     $inBlock = $false
@@ -50,7 +50,7 @@ function Get-IgnoredAppsFromConfig {
             if ($proc) { [void]$ignored.Add($proc) }
         }
     }
-    return $ignored
+    return ,$ignored
 }
 
 if ($CountOnly) {
