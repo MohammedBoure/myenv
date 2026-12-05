@@ -133,6 +133,8 @@ window_rules:
       # Ignores the YASB GlazeWM app-ignore picker popup.
       - window_title: { regex: '.*myenv-glazewm-ignore-picker.*' }
       # --- USER CUSTOM IGNORED APPS (Managed via YASB) ---
+      # Ignore App: python
+      - window_process: { regex: '(?i)^python$' }
       # --- END USER CUSTOM IGNORED APPS ---
       # Ignores myenv toast notifications
       - window_title: { regex: '.*myenv-ignore-toast.*' }
