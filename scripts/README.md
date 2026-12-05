@@ -42,4 +42,5 @@ Central automation scripts, system configuration utilities, and native binary la
 | [`install-micro.ps1`](file:///C:/Users/moham/Documents/myenv/scripts/install-micro.ps1) | Installs Micro text editor via WinGet, Scoop, or direct GitHub release fallback. |
 | [`setup-micro.ps1`](file:///C:/Users/moham/Documents/myenv/scripts/setup-micro.ps1) | Configures Micro text editor for VS Code parity, links configurations, installs `filemanager` plugin, and sets Git default editor. |
 | [`ignore-focused-window.ps1`](file:///C:/Users/moham/Documents/myenv/scripts/ignore-focused-window.ps1) | Toggles ignore state for focused window, shrinks & centers dialogs, and persists rules to GlazeWM config (`Alt + Shift + I` toggle, `-List` to view). |
+| [`glazewm-app-ignore-picker.ps1`](file:///C:/Users/moham/Documents/myenv/scripts/glazewm-app-ignore-picker.ps1) | YASB top-bar popup UI picker to select/unselect applications ignored by GlazeWM (`-CountOnly` for bar badge). |
 | [`docs.ps1`](file:///C:/Users/moham/Documents/myenv/scripts/docs.ps1) | Interactive CLI documentation viewer. |

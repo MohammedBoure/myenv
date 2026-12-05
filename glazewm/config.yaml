@@ -130,6 +130,10 @@ window_rules:
       - window_title: { regex: '(?i).*Quick Symbols & Words.*' }
       # Ignores the centered myenv application launcher.
       - window_title: { regex: '.*myenv-app-launcher.*' }
+      # Ignores the YASB GlazeWM app-ignore picker popup.
+      - window_title: { regex: '.*myenv-glazewm-ignore-picker.*' }
+      # --- USER CUSTOM IGNORED APPS (Managed via YASB) ---
+      # --- END USER CUSTOM IGNORED APPS ---
       # Ignores myenv toast notifications
       - window_title: { regex: '.*myenv-ignore-toast.*' }
       # Native Windows dialogs (#32770) and file/folder pickers

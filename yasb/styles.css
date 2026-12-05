@@ -70,7 +70,8 @@
 .memory-widget:hover,
 .power-menu-widget:hover,
 .github-widget:hover,
-.microphone-widget:hover {
+.microphone-widget:hover,
+.glazewm-ignore-widget:hover {
     background-color: rgba(35, 35, 35, 0.85);
     border-color: rgba(255, 255, 255, 0.25);
 }

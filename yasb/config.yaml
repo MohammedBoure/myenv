@@ -37,6 +37,7 @@ bars:
     widgets:
       left:
       - glazewm_workspaces
+      - glazewm_ignore_apps
       center:
       - clock
       right:
@@ -270,6 +271,20 @@ widgets:
       horizontal_label: "\udb81\udce1"
       vertical_label: "\udb81\udce2"
   
+  glazewm_ignore_apps:
+    type: yasb.custom.CustomWidget
+    options:
+      label: "<span>\uE71C</span> {data}"
+      label_alt: "<span>\uE71C</span> Ignored: {data}"
+      class_name: glazewm-ignore-widget
+      exec_options:
+        run_cmd: powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Users\moham\Documents\myenv\scripts\glazewm-app-ignore-picker.ps1 -CountOnly
+        run_interval: 5000
+        return_format: string
+        hide_empty: false
+      callbacks:
+        on_left: exec powershell.exe -sta -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Users\moham\Documents\myenv\scripts\glazewm-app-ignore-picker.ps1
+        on_right: toggle_label
   glazewm_workspaces:
     type: "glazewm.workspaces.GlazewmWorkspacesWidget"
     options:
