@@ -23,8 +23,8 @@ if (-not (Test-Path $configPath)) {
 }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$startMarker = '# --- USER CUSTOM IGNORED APPS (Managed via YASB) ---'
-$endMarker = '# --- END USER CUSTOM IGNORED APPS ---'
+$startMarker = '# --- USER CUSTOM FLOATING APPS (Managed via YASB) ---'
+$endMarker = '# --- END USER CUSTOM FLOATING APPS ---'
 
 function Get-IgnoredAppsFromConfig {
     param([string]$Path)
@@ -45,7 +45,7 @@ function Get-IgnoredAppsFromConfig {
             $inBlock = $false
             break
         }
-        if ($inBlock -and $trimmed -match '^\#\s*Ignore App:\s*(.+)$') {
+        if ($inBlock -and $trimmed -match '^\#\s*(?:Float|Ignore) App:\s*(.+)$') {
             $proc = $Matches[1].Trim()
             if ($proc) { [void]$ignored.Add($proc) }
         }
@@ -238,7 +238,8 @@ public class Win32PickerHelper {
     function Save-IgnoredAppsToConfig {
         param(
             [string]$Path,
-            [string[]]$SelectedProcesses
+            [string[]]$SelectedProcesses,
+            [System.Collections.Generic.HashSet[string]]$PreviouslySelected
         )
 
         if (-not (Test-Path $Path)) {
@@ -257,34 +258,62 @@ public class Win32PickerHelper {
             elseif ($t -eq $endMarker -and $startIdx -ge 0) { $endIdx = $i; break }
         }
 
+        $uniqueSelected = @($SelectedProcesses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
+
         $newBlock = [System.Collections.Generic.List[string]]::new()
-        $newBlock.Add("      $startMarker")
-        foreach ($proc in ($SelectedProcesses | Sort-Object -Unique)) {
-            $escaped = [Regex]::Escape($proc)
-            $newBlock.Add("      # Ignore App: $proc")
-            $newBlock.Add("      - window_process: { regex: '(?i)^$escaped$' }")
+        $newBlock.Add("  $startMarker")
+        if ($uniqueSelected.Count -gt 0) {
+            $newBlock.Add("  - commands: ['set-floating']")
+            $newBlock.Add("    match:")
+            foreach ($proc in $uniqueSelected) {
+                $escaped = [Regex]::Escape($proc)
+                $newBlock.Add("      # Float App: $proc")
+                $newBlock.Add("      - window_process: { regex: '(?i)^$escaped$' }")
+            }
         }
-        $newBlock.Add("      $endMarker")
+        $newBlock.Add("  $endMarker")
 
         if ($startIdx -ge 0 -and $endIdx -ge $startIdx) {
             $lines.RemoveRange($startIdx, ($endIdx - $startIdx + 1))
             $lines.InsertRange($startIdx, $newBlock)
         } else {
-            $inserted = $false
+            # Insert right after NetLimiter floating rule or before `# Ignores any Zebar`
+            $insertAt = $lines.Count
             for ($i = 0; $i -lt $lines.Count; $i++) {
-                if ($lines[$i].Trim() -eq 'match:') {
-                    $lines.InsertRange($i + 1, $newBlock)
-                    $inserted = $true
+                if ($lines[$i] -match 'NetLimiter|nlclient') {
+                    $insertAt = $i + 1
                     break
                 }
             }
-            if (-not $inserted) {
-                throw "Could not find 'match:' section under window_rules in $Path"
-            }
+            $lines.InsertRange($insertAt, $newBlock)
         }
 
         [System.IO.File]::WriteAllLines($Path, $lines, $utf8NoBom)
         & $glazewmExe command wm-reload-config 2>$null | Out-Null
+
+        # Apply immediately to currently open windows so user doesn't need to reopen them
+        try {
+            $selectedSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($s in $uniqueSelected) { [void]$selectedSet.Add($s) }
+
+            $winJson = & $glazewmExe query windows 2>$null
+            if ($winJson) {
+                $winParsed = $winJson | ConvertFrom-Json
+                if ($winParsed.success -and $winParsed.data -and $winParsed.data.windows) {
+                    foreach ($w in $winParsed.data.windows) {
+                        $pName = [string]$w.processName
+                        if ([string]::IsNullOrWhiteSpace($pName)) { continue }
+                        if ($selectedSet.Contains($pName)) {
+                            & $glazewmExe command --id $w.id set-floating 2>$null | Out-Null
+                        } elseif ($PreviouslySelected -and $PreviouslySelected.Contains($pName)) {
+                            & $glazewmExe command --id $w.id set-tiling 2>$null | Out-Null
+                        }
+                    }
+                }
+            }
+        } catch {
+            # Non-fatal if live window update fails
+        }
     }
 
     [xml]$xaml = @"
@@ -565,7 +594,7 @@ public class Win32PickerHelper {
 
     $saveBtn.Add_Click({
         $selected = @($allItems | Where-Object { -not $_.IsHeader -and $_.IsIgnored } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
-        Save-IgnoredAppsToConfig -Path $configPath -SelectedProcesses $selected
+        Save-IgnoredAppsToConfig -Path $configPath -SelectedProcesses $selected -PreviouslySelected $ignoredSet
         $window.Close()
     })
 
