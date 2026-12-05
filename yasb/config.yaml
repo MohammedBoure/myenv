@@ -283,7 +283,7 @@ widgets:
         return_format: string
         hide_empty: false
       callbacks:
-        on_left: "exec powershell.exe -sta -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\Users\\moham\\Documents\\myenv\\scripts\\glazewm-app-ignore-picker.ps1"
+        on_left: "exec powershell.exe -sta -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:/Users/moham/Documents/myenv/scripts/glazewm-app-ignore-picker.ps1"
         on_right: "toggle_label"
   glazewm_workspaces:
     type: "glazewm.workspaces.GlazewmWorkspacesWidget"

@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Popup UI picker to manage applications ignored by GlazeWM, triggered from YASB top bar.
+    Popup UI picker to manage applications ignored by GlazeWM, grouped by Workspace, triggered from YASB top bar.
 .DESCRIPTION
-    Displays currently running windowed applications and already-ignored applications with checkboxes.
+    Displays all GlazeWM workspaces and the applications inside each workspace with checkboxes.
     Updates the `# --- USER CUSTOM IGNORED APPS (Managed via YASB) ---` block in GlazeWM config.yaml
     and reloads GlazeWM configuration immediately.
 
@@ -59,7 +59,7 @@ if ($CountOnly) {
     exit 0
 }
 
-# Single-instance guard so clicking the bar button toggles/focuses cleanly
+# Single-instance guard so clicking the bar button doesn't stack duplicate popups
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Global\MyEnvGlazeWMIgnorePicker', [ref]$createdNew)
 if (-not $createdNew) {
@@ -69,49 +69,7 @@ if (-not $createdNew) {
 try {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-    $excludedSystemProcs = @(
-        'yasb', 'glazewm', 'glazewm-watcher', 'FocusedBorder', 'tacky-borders',
-        'QuickTranslate', 'QuickSymbols', 'TextInputHost', 'ShellExperienceHost',
-        'SearchHost', 'StartMenuExperienceHost', 'SystemSettings', 'ApplicationFrameHost',
-        'LockApp', 'dwm', 'csrss', 'winlogon', 'taskhostw', 'sihost'
-    )
-
-    $ignoredSet = Get-IgnoredAppsFromConfig -Path $configPath
-    $appMap = @{}
-
-    # 1. Query windows directly from GlazeWM (most accurate source for managed processName + title)
-    $glazewmExe = Join-Path $env:ProgramFiles 'glzr.io\GlazeWM\cli\glazewm.exe'
-    if (-not (Test-Path $glazewmExe)) { $glazewmExe = 'glazewm.exe' }
-
-    try {
-        $rawJson = & $glazewmExe query windows 2>$null
-        if ($rawJson) {
-            $parsed = $rawJson | ConvertFrom-Json
-            if ($parsed.success -and $parsed.data -and $parsed.data.windows) {
-                foreach ($w in $parsed.data.windows) {
-                    $name = [string]$w.processName
-                    if ([string]::IsNullOrWhiteSpace($name)) { continue }
-                    if ($excludedSystemProcs -contains $name) { continue }
-                    $title = [string]$w.title
-                    if ($title.Length -gt 52) { $title = $title.Substring(0, 49) + '...' }
-
-                    if (-not $appMap.ContainsKey($name)) {
-                        $appMap[$name] = [PSCustomObject]@{
-                            ProcessName = $name
-                            Description = if ($title) { $title } else { 'نافذة نشطة' }
-                            IsRunning   = $true
-                            IsIgnored   = $ignoredSet.Contains($name)
-                        }
-                    }
-                }
-            }
-        }
-    } catch {
-        # Fallback handled below
-    }
-
-    # 2. Fallback / supplement via Win32 EnumWindows for visible windows not in GlazeWM (e.g. already ignored)
-    if (-not ([System.Management.Automation.PSTypeName]'Win32WindowEnum').Type) {
+    if (-not ([System.Management.Automation.PSTypeName]'Win32PickerHelper').Type) {
         Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -119,7 +77,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public class Win32WindowEnum {
+public class Win32PickerHelper {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")]
@@ -136,6 +94,9 @@ public class Win32WindowEnum {
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     public static List<string[]> GetVisibleWindows() {
         var result = new List<string[]>();
@@ -161,40 +122,117 @@ public class Win32WindowEnum {
 "@
     }
 
-    foreach ($entry in [Win32WindowEnum]::GetVisibleWindows()) {
-        $name = $entry[0]
-        $title = $entry[1]
-        if ([string]::IsNullOrWhiteSpace($name) -or ($excludedSystemProcs -contains $name)) { continue }
-        if ($title -match 'myenv-glazewm-ignore-picker|myenv-app-launcher|myenv-ignore-toast') { continue }
-        if ($title.Length -gt 52) { $title = $title.Substring(0, 49) + '...' }
+    $excludedSystemProcs = @(
+        'yasb', 'glazewm', 'glazewm-watcher', 'FocusedBorder', 'tacky-borders',
+        'QuickTranslate', 'QuickSymbols', 'TextInputHost', 'ShellExperienceHost',
+        'SearchHost', 'StartMenuExperienceHost', 'SystemSettings', 'ApplicationFrameHost',
+        'LockApp', 'dwm', 'csrss', 'winlogon', 'taskhostw', 'sihost'
+    )
 
-        if (-not $appMap.ContainsKey($name)) {
-            $appMap[$name] = [PSCustomObject]@{
-                ProcessName = $name
-                Description = $title
-                IsRunning   = $true
-                IsIgnored   = $ignoredSet.Contains($name)
+    $ignoredSet = Get-IgnoredAppsFromConfig -Path $configPath
+    $glazewmExe = Join-Path $env:ProgramFiles 'glzr.io\GlazeWM\cli\glazewm.exe'
+    if (-not (Test-Path $glazewmExe)) { $glazewmExe = 'glazewm.exe' }
+
+    function Get-WindowsFromNode {
+        param($Node)
+        $list = New-Object System.Collections.Generic.List[object]
+        if ($null -eq $Node) { return $list }
+        if ($Node.type -eq 'window') {
+            $list.Add($Node)
+        } elseif ($Node.children) {
+            foreach ($child in $Node.children) {
+                foreach ($w in (Get-WindowsFromNode -Node $child)) {
+                    $list.Add($w)
+                }
             }
         }
+        return $list
     }
 
-    # 2. Ensure already-ignored apps appear even if not currently running
-    foreach ($ignoredName in $ignoredSet) {
-        if (-not $appMap.ContainsKey($ignoredName)) {
-            $appMap[$ignoredName] = [PSCustomObject]@{
-                ProcessName = $ignoredName
-                Description = 'مستثنى حالياً (غير مفتوح الآن)'
-                IsRunning   = $false
-                IsIgnored   = $true
-            }
-        }
-    }
-
-    # Build observable list sorted: Ignored first, then Running alphabetically
+    # Build grouped items: Workspace header + window/app items
+    # Each item has: IsHeader (bool), WorkspaceLabel (string), ProcessName (string), Description (string), IsIgnored (bool)
     $allItems = New-Object System.Collections.ObjectModel.ObservableCollection[object]
-    $sorted = $appMap.Values | Sort-Object @{Expression = 'IsIgnored'; Descending = $true }, @{Expression = 'ProcessName'; Descending = $false }
-    foreach ($item in $sorted) {
-        [void]$allItems.Add($item)
+    $seenInWorkspaces = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+
+    try {
+        $wsJson = & $glazewmExe query workspaces 2>$null
+        if ($wsJson) {
+            $wsParsed = $wsJson | ConvertFrom-Json
+            if ($wsParsed.success -and $wsParsed.data -and $wsParsed.data.workspaces) {
+                foreach ($ws in $wsParsed.data.workspaces) {
+                    $windows = Get-WindowsFromNode -Node $ws
+                    $wsProcs = @{}
+                    foreach ($w in $windows) {
+                        $proc = [string]$w.processName
+                        if ([string]::IsNullOrWhiteSpace($proc) -or ($excludedSystemProcs -contains $proc)) { continue }
+                        $title = [string]$w.title
+                        if ($title.Length -gt 48) { $title = $title.Substring(0, 45) + '...' }
+                        if (-not $wsProcs.ContainsKey($proc)) {
+                            $wsProcs[$proc] = $title
+                        }
+                    }
+
+                    if ($wsProcs.Count -gt 0) {
+                        $wsName = if ($ws.displayName) { $ws.displayName } else { $ws.name }
+                        $activeTag = if ($ws.isDisplayed) { '  (نشطة)' } else { '' }
+                        [void]$allItems.Add([PSCustomObject]@{
+                            IsHeader       = $true
+                            WorkspaceLabel = "مساحة العمل $wsName$activeTag"
+                            ProcessName    = ''
+                            Description    = "$($wsProcs.Count) برنامج"
+                            IsIgnored      = $false
+                        })
+
+                        foreach ($proc in ($wsProcs.Keys | Sort-Object)) {
+                            [void]$seenInWorkspaces.Add($proc)
+                            [void]$allItems.Add([PSCustomObject]@{
+                                IsHeader       = $false
+                                WorkspaceLabel = "مساحة العمل $wsName"
+                                ProcessName    = $proc
+                                Description    = $wsProcs[$proc]
+                                IsIgnored      = $ignoredSet.Contains($proc)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        # Fallback to Win32 below
+    }
+
+    # Add already-ignored apps (e.g. currently unmanaged by GlazeWM because they are ignored)
+    $visibleWinMap = @{}
+    foreach ($entry in [Win32PickerHelper]::GetVisibleWindows()) {
+        $pName = $entry[0]
+        $pTitle = $entry[1]
+        if ([string]::IsNullOrWhiteSpace($pName) -or ($excludedSystemProcs -contains $pName)) { continue }
+        if ($pTitle -match 'myenv-glazewm-ignore-picker|myenv-app-launcher|myenv-ignore-toast') { continue }
+        if (-not $visibleWinMap.ContainsKey($pName)) {
+            if ($pTitle.Length -gt 48) { $pTitle = $pTitle.Substring(0, 45) + '...' }
+            $visibleWinMap[$pName] = $pTitle
+        }
+    }
+
+    $extraIgnored = @($ignoredSet | Where-Object { -not $seenInWorkspaces.Contains($_) } | Sort-Object)
+    if ($extraIgnored.Count -gt 0) {
+        [void]$allItems.Add([PSCustomObject]@{
+            IsHeader       = $true
+            WorkspaceLabel = 'برامج مستثناة حالياً'
+            ProcessName    = ''
+            Description    = "$($extraIgnored.Count) برنامج"
+            IsIgnored      = $false
+        })
+        foreach ($proc in $extraIgnored) {
+            $desc = if ($visibleWinMap.ContainsKey($proc)) { $visibleWinMap[$proc] } else { 'مستثنى من مدير النوافذ' }
+            [void]$allItems.Add([PSCustomObject]@{
+                IsHeader       = $false
+                WorkspaceLabel = 'برامج مستثناة حالياً'
+                ProcessName    = $proc
+                Description    = $desc
+                IsIgnored      = $true
+            })
+        }
     }
 
     function Save-IgnoredAppsToConfig {
@@ -232,7 +270,6 @@ public class Win32WindowEnum {
             $lines.RemoveRange($startIdx, ($endIdx - $startIdx + 1))
             $lines.InsertRange($startIdx, $newBlock)
         } else {
-            # Fallback: insert right after the first `match:` under `window_rules:`
             $inserted = $false
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 if ($lines[$i].Trim() -eq 'match:') {
@@ -247,9 +284,6 @@ public class Win32WindowEnum {
         }
 
         [System.IO.File]::WriteAllLines($Path, $lines, $utf8NoBom)
-
-        $glazewmExe = Join-Path $env:ProgramFiles 'glzr.io\GlazeWM\cli\glazewm.exe'
-        if (-not (Test-Path $glazewmExe)) { $glazewmExe = 'glazewm.exe' }
         & $glazewmExe command wm-reload-config 2>$null | Out-Null
     }
 
@@ -257,12 +291,12 @@ public class Win32WindowEnum {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="myenv-glazewm-ignore-picker"
-        Width="400" Height="470"
+        Width="430" Height="500"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="False"
         Background="#121212"
-        BorderBrush="#2E2E2E"
+        BorderBrush="#333333"
         BorderThickness="1"
         Topmost="True"
         ShowInTaskbar="False"
@@ -283,8 +317,8 @@ public class Win32WindowEnum {
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Vertical" FlowDirection="RightToLeft">
-                    <TextBlock Text="استثناء البرامج من مدير النوافذ" Foreground="#F5F5F5" FontSize="13.5" FontWeight="SemiBold"/>
-                    <TextBlock x:Name="SubtitleText" Text="حدد البرامج التي لا تريد تقسيم نوافذها" Foreground="#9E9E9E" FontSize="11" Margin="0,2,0,0"/>
+                    <TextBlock Text="استثناء البرامج حسب مساحات العمل" Foreground="#F5F5F5" FontSize="13.5" FontWeight="SemiBold"/>
+                    <TextBlock Text="حدد البرامج التي لا تريد تقسيم نوافذها في GlazeWM" Foreground="#9E9E9E" FontSize="11" Margin="0,2,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Background="#222222" BorderBrush="#333333" BorderThickness="1" Padding="7,3" VerticalAlignment="Center" Margin="0,0,6,0">
@@ -310,7 +344,7 @@ public class Win32WindowEnum {
                          FontSize="12"
                          FlowDirection="RightToLeft"/>
                 <TextBlock x:Name="SearchPlaceholder"
-                           Text="ابحث عن اسم البرنامج..."
+                           Text="ابحث عن برنامج أو مساحة عمل..."
                            Foreground="#757575"
                            FontSize="12"
                            Margin="10,7,10,0"
@@ -319,13 +353,13 @@ public class Win32WindowEnum {
             </Grid>
         </Border>
 
-        <!-- App List -->
+        <!-- Workspaces & Apps List -->
         <ListBox x:Name="AppListBox"
                  Grid.Row="2"
                  Background="#121212"
                  BorderThickness="0"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                 Padding="6,6">
+                 Padding="8,6">
             <ListBox.ItemContainerStyle>
                 <Style TargetType="ListBoxItem">
                     <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
@@ -340,6 +374,13 @@ public class Win32WindowEnum {
                                     <ContentPresenter/>
                                 </Border>
                                 <ControlTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsHeader}" Value="True">
+                                        <Setter TargetName="ItemBorder" Property="Background" Value="#141414"/>
+                                        <Setter TargetName="ItemBorder" Property="BorderBrush" Value="#2C2C2C"/>
+                                        <Setter TargetName="ItemBorder" Property="BorderThickness" Value="0,0,0,1"/>
+                                        <Setter TargetName="ItemBorder" Property="Padding" Value="4,6,4,4"/>
+                                        <Setter Property="IsHitTestVisible" Value="False"/>
+                                    </DataTrigger>
                                     <Trigger Property="IsMouseOver" Value="True">
                                         <Setter TargetName="ItemBorder" Property="Background" Value="#222222"/>
                                         <Setter TargetName="ItemBorder" Property="BorderBrush" Value="#3A3A3A"/>
@@ -353,20 +394,39 @@ public class Win32WindowEnum {
             <ListBox.ItemTemplate>
                 <DataTemplate>
                     <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <CheckBox Grid.Column="0"
-                                  IsChecked="{Binding IsIgnored, Mode=TwoWay}"
-                                  VerticalAlignment="Center"
-                                  Margin="2,0,10,0"
-                                  Cursor="Hand"/>
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding ProcessName}" Foreground="#F5F5F5" FontSize="12.5" FontWeight="SemiBold"/>
-                            <TextBlock Text="{Binding Description}" Foreground="#9E9E9E" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
-                        </StackPanel>
+                        <!-- Workspace Group Header -->
+                        <Grid x:Name="HeaderPanel" Visibility="Collapsed" FlowDirection="RightToLeft">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="{Binding WorkspaceLabel}" Foreground="#FFFFFF" FontSize="12" FontWeight="SemiBold"/>
+                            <TextBlock Grid.Column="1" Text="{Binding Description}" Foreground="#8A8A8A" FontSize="11"/>
+                        </Grid>
+
+                        <!-- App Item -->
+                        <Grid x:Name="AppPanel" Visibility="Visible">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <CheckBox Grid.Column="0"
+                                      IsChecked="{Binding IsIgnored, Mode=TwoWay}"
+                                      VerticalAlignment="Center"
+                                      Margin="2,0,10,0"
+                                      Cursor="Hand"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding ProcessName}" Foreground="#F5F5F5" FontSize="12.5" FontWeight="SemiBold"/>
+                                <TextBlock Text="{Binding Description}" Foreground="#9E9E9E" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                            </StackPanel>
+                        </Grid>
                     </Grid>
+                    <DataTemplate.Triggers>
+                        <DataTrigger Binding="{Binding IsHeader}" Value="True">
+                            <Setter TargetName="HeaderPanel" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="AppPanel" Property="Visibility" Value="Collapsed"/>
+                        </DataTrigger>
+                    </DataTemplate.Triggers>
                 </DataTemplate>
             </ListBox.ItemTemplate>
         </ListBox>
@@ -415,24 +475,49 @@ public class Win32WindowEnum {
         param($item)
         $q = $searchBox.Text.Trim()
         if ([string]::IsNullOrEmpty($q)) { return $true }
-        return ($item.ProcessName -like "*$q*") -or ($item.Description -like "*$q*")
+        if ($item.IsHeader) { return $item.WorkspaceLabel -like "*$q*" }
+        return ($item.ProcessName -like "*$q*") -or ($item.Description -like "*$q*") -or ($item.WorkspaceLabel -like "*$q*")
     }
     $appListBox.ItemsSource = $view
 
     $updateCount = {
-        $n = ($allItems | Where-Object { $_.IsIgnored }).Count
-        $countBadge.Text = "$n مستثنى"
+        $uniqueSelected = @($allItems | Where-Object { -not $_.IsHeader -and $_.IsIgnored } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+        $countBadge.Text = "$($uniqueSelected.Count) مستثنى"
     }
     & $updateCount
 
-    # Update count when any checkbox is clicked
+    # Sync checkbox state across workspaces for the same ProcessName
     $appListBox.AddHandler(
         [System.Windows.Controls.Primitives.ToggleButton]::CheckedEvent,
-        [System.Windows.RoutedEventHandler]{ & $updateCount }
+        [System.Windows.RoutedEventHandler]{
+            param($sender, $e)
+            $item = $e.OriginalSource.DataContext
+            if ($item -and $item.ProcessName) {
+                foreach ($other in $allItems) {
+                    if (-not $other.IsHeader -and $other.ProcessName -ieq $item.ProcessName) {
+                        $other.IsIgnored = $true
+                    }
+                }
+                $view.Refresh()
+            }
+            & $updateCount
+        }
     )
     $appListBox.AddHandler(
         [System.Windows.Controls.Primitives.ToggleButton]::UncheckedEvent,
-        [System.Windows.RoutedEventHandler]{ & $updateCount }
+        [System.Windows.RoutedEventHandler]{
+            param($sender, $e)
+            $item = $e.OriginalSource.DataContext
+            if ($item -and $item.ProcessName) {
+                foreach ($other in $allItems) {
+                    if (-not $other.IsHeader -and $other.ProcessName -ieq $item.ProcessName) {
+                        $other.IsIgnored = $false
+                    }
+                }
+                $view.Refresh()
+            }
+            & $updateCount
+        }
     )
 
     $searchBox.Add_TextChanged({
@@ -444,43 +529,36 @@ public class Win32WindowEnum {
         $view.Refresh()
     })
 
-    $script:isBrowsingFile = $false
-
     $browseBtn.Add_Click({
-        $script:isBrowsingFile = $true
-        try {
-            $dlg = New-Object System.Windows.Forms.OpenFileDialog
-            $dlg.Title = 'اختر ملف البرنامج (.exe)'
-            $dlg.Filter = 'Executable Files (*.exe)|*.exe'
-            $dlg.InitialDirectory = $env:ProgramFiles
-            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-                $procName = [System.IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
-                $existing = $allItems | Where-Object { $_.ProcessName -ieq $procName } | Select-Object -First 1
-                if ($existing) {
-                    $existing.IsIgnored = $true
-                } else {
-                    $newItem = [PSCustomObject]@{
-                        ProcessName = $procName
-                        Description = $dlg.FileName
-                        IsRunning   = $false
-                        IsIgnored   = $true
-                    }
-                    $allItems.Insert(0, $newItem)
-                }
-                $view.Refresh()
-                & $updateCount
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = 'اختر ملف البرنامج (.exe)'
+        $dlg.Filter = 'Executable Files (*.exe)|*.exe'
+        $dlg.InitialDirectory = $env:ProgramFiles
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $procName = [System.IO.Path]::GetFileNameWithoutExtension($dlg.FileName)
+            $existing = @($allItems | Where-Object { -not $_.IsHeader -and $_.ProcessName -ieq $procName })
+            if ($existing.Count -gt 0) {
+                foreach ($ex in $existing) { $ex.IsIgnored = $true }
+            } else {
+                $allItems.Add([PSCustomObject]@{
+                    IsHeader       = $false
+                    WorkspaceLabel = 'مضاف يدوياً'
+                    ProcessName    = $procName
+                    Description    = $dlg.FileName
+                    IsIgnored      = $true
+                })
             }
-        } finally {
-            $script:isBrowsingFile = $false
-            $window.Activate() | Out-Null
+            $view.Refresh()
+            & $updateCount
         }
+        $window.Activate() | Out-Null
     })
 
     $cancelBtn.Add_Click({ $window.Close() })
     $closeHeaderBtn.Add_Click({ $window.Close() })
 
     $saveBtn.Add_Click({
-        $selected = @($allItems | Where-Object { $_.IsIgnored } | ForEach-Object { $_.ProcessName })
+        $selected = @($allItems | Where-Object { -not $_.IsHeader -and $_.IsIgnored } | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
         Save-IgnoredAppsToConfig -Path $configPath -SelectedProcesses $selected
         $window.Close()
     })
@@ -491,7 +569,7 @@ public class Win32WindowEnum {
         }
     })
 
-    # Position popup near mouse cursor, clamped to the current monitor work area
+    # Position popup near top-left under the YASB bar (or cursor), clamped to screen work area
     $cursor = [System.Windows.Forms.Cursor]::Position
     $screen = [System.Windows.Forms.Screen]::FromPoint($cursor)
     $dpiX = 1.0
@@ -510,17 +588,18 @@ public class Win32WindowEnum {
     $workBottom = $screen.WorkingArea.Bottom / $dpiY
 
     $left = ($cursor.X / $dpiX) - ($window.Width / 2)
-    $top = ($cursor.Y / $dpiY) + 12
+    $top = $workTop + 6
 
     if ($left -lt ($workLeft + 8)) { $left = $workLeft + 8 }
     if (($left + $window.Width) -gt ($workRight - 8)) { $left = $workRight - $window.Width - 8 }
-    if ($top -lt ($workTop + 8)) { $top = $workTop + 8 }
     if (($top + $window.Height) -gt ($workBottom - 8)) { $top = $workBottom - $window.Height - 8 }
 
     $window.Left = $left
     $window.Top = $top
 
     $window.Add_Loaded({
+        $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+        [Win32PickerHelper]::SetForegroundWindow($hwnd) | Out-Null
         $window.Activate() | Out-Null
         $searchBox.Focus() | Out-Null
     })
