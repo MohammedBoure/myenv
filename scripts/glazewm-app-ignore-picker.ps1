@@ -79,21 +79,99 @@ try {
     $ignoredSet = Get-IgnoredAppsFromConfig -Path $configPath
     $appMap = @{}
 
-    # 1. Add currently running windowed processes
-    $runningProcs = Get-Process | Where-Object {
-        $_.MainWindowHandle -ne [IntPtr]::Zero -and
-        -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) -and
-        ($excludedSystemProcs -notcontains $_.ProcessName)
+    # 1. Query windows directly from GlazeWM (most accurate source for managed processName + title)
+    $glazewmExe = Join-Path $env:ProgramFiles 'glzr.io\GlazeWM\cli\glazewm.exe'
+    if (-not (Test-Path $glazewmExe)) { $glazewmExe = 'glazewm.exe' }
+
+    try {
+        $rawJson = & $glazewmExe query windows 2>$null
+        if ($rawJson) {
+            $parsed = $rawJson | ConvertFrom-Json
+            if ($parsed.success -and $parsed.data -and $parsed.data.windows) {
+                foreach ($w in $parsed.data.windows) {
+                    $name = [string]$w.processName
+                    if ([string]::IsNullOrWhiteSpace($name)) { continue }
+                    if ($excludedSystemProcs -contains $name) { continue }
+                    $title = [string]$w.title
+                    if ($title.Length -gt 52) { $title = $title.Substring(0, 49) + '...' }
+
+                    if (-not $appMap.ContainsKey($name)) {
+                        $appMap[$name] = [PSCustomObject]@{
+                            ProcessName = $name
+                            Description = if ($title) { $title } else { 'نافذة نشطة' }
+                            IsRunning   = $true
+                            IsIgnored   = $ignoredSet.Contains($name)
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        # Fallback handled below
     }
 
-    foreach ($p in $runningProcs) {
-        $name = $p.ProcessName
+    # 2. Fallback / supplement via Win32 EnumWindows for visible windows not in GlazeWM (e.g. already ignored)
+    if (-not ([System.Management.Automation.PSTypeName]'Win32WindowEnum').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class Win32WindowEnum {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    public static List<string[]> GetVisibleWindows() {
+        var result = new List<string[]>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            int len = GetWindowTextLength(hWnd);
+            if (len <= 0) return true;
+            var sb = new StringBuilder(len + 1);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString();
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            uint pid = 0;
+            GetWindowThreadProcessId(hWnd, out pid);
+            try {
+                var p = Process.GetProcessById((int)pid);
+                result.Add(new string[] { p.ProcessName, title });
+            } catch {}
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+"@
+    }
+
+    foreach ($entry in [Win32WindowEnum]::GetVisibleWindows()) {
+        $name = $entry[0]
+        $title = $entry[1]
+        if ([string]::IsNullOrWhiteSpace($name) -or ($excludedSystemProcs -contains $name)) { continue }
+        if ($title -match 'myenv-glazewm-ignore-picker|myenv-app-launcher|myenv-ignore-toast') { continue }
+        if ($title.Length -gt 52) { $title = $title.Substring(0, 49) + '...' }
+
         if (-not $appMap.ContainsKey($name)) {
-            $desc = $p.MainWindowTitle
-            if ($desc.Length -gt 52) { $desc = $desc.Substring(0, 49) + '...' }
             $appMap[$name] = [PSCustomObject]@{
                 ProcessName = $name
-                Description = $desc
+                Description = $title
                 IsRunning   = $true
                 IsIgnored   = $ignoredSet.Contains($name)
             }
@@ -415,7 +493,6 @@ try {
     # Position popup near mouse cursor, clamped to the current monitor work area
     $cursor = [System.Windows.Forms.Cursor]::Position
     $screen = [System.Windows.Forms.Screen]::FromPoint($cursor)
-    $source = [System.Windows.PresentationSource]::FromVisual([System.Windows.Application]::Current)
     $dpiX = 1.0
     $dpiY = 1.0
     $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
