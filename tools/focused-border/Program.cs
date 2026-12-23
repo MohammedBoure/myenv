@@ -73,6 +73,9 @@ namespace MyEnv.FocusedBorder
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
         [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
         private static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -140,6 +143,7 @@ namespace MyEnv.FocusedBorder
         private readonly WinEventDelegate _winEventProc;
 
         private IntPtr _lastHwnd = IntPtr.Zero;
+        private IntPtr _ignoredHwnd = IntPtr.Zero;
         private RECT _lastRect;
         private readonly StringBuilder _classBuffer = new StringBuilder(256);
 
@@ -246,7 +250,13 @@ namespace MyEnv.FocusedBorder
                 return;
             }
 
-            // Filter out desktop, taskbars, and launchers
+            // Filter out desktop, taskbars, launchers, and YASB status bar / popups
+            if (fgHwnd == _ignoredHwnd)
+            {
+                HideBorder();
+                return;
+            }
+
             _classBuffer.Length = 0;
             GetClassName(fgHwnd, _classBuffer, 256);
             string cls = _classBuffer.ToString();
@@ -261,6 +271,28 @@ namespace MyEnv.FocusedBorder
             {
                 HideBorder();
                 return;
+            }
+
+            // Exclude YASB popups (audio menu, calendar, CPU/RAM menus, etc.) to keep them borderless and instant
+            if (cls.StartsWith("Qt", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    GetWindowThreadProcessId(fgHwnd, out uint pid);
+                    using (var proc = Process.GetProcessById((int)pid))
+                    {
+                        if (string.Equals(proc.ProcessName, "yasb", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _ignoredHwnd = fgHwnd;
+                            HideBorder();
+                            return;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Process exited or access denied; continue normally
+                }
             }
 
             // Obtain true visible bounds

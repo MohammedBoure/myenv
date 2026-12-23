@@ -300,89 +300,110 @@
 
 /* Traffic Widget - Icon-only default, expands on click */
 .traffic-widget {
-    padding: 2px 8px;
+    padding: 2px 9px;
 }
 
 .traffic-widget .icon {
+    font-family: "Segoe Fluent Icons";
+    font-size: 13px;
     padding-right: 0px;
+    color: #e5e5e5;
 }
 
 /* Volume Widget Bar States */
+.volume-widget {
+    padding: 2px 9px;
+}
+
 .volume-widget .icon {
     padding-right: 0px;
+    font-size: 14px;
+    color: #e5e5e5;
 }
 
 .volume-widget .icon.muted,
 .volume-widget .label.muted {
-    color: #707070;
+    color: #a8a8a8;
 }
 
 /* Audio & Microphone Menus - Fast Sharp Obsidian Dark Theme */
 .audio-menu,
 .microphone-menu {
-    background-color: #0e0e0e;
+    background-color: #0f0f0f;
     min-width: 320px;
     max-width: 360px;
-    padding: 8px;
+    padding: 10px;
     border: 1px solid #2e2e2e;
-    border-radius: 0px !important;
+    border-radius: 0px;
 }
 
 /* Master Volume Slider Row */
 .audio-menu .system-volume-container,
 .microphone-menu .system-volume-container {
-    background-color: #151515;
-    border: 1px solid #242424;
+    background-color: #161616;
+    border: 1px solid #262626;
     padding: 6px 8px;
-    margin-bottom: 6px;
+    margin-top: 6px;
 }
 
 .audio-menu .system-volume-container .volume-slider,
-.microphone-menu .system-volume-container .volume-slider {
+.microphone-menu .system-volume-container .volume-slider,
+.audio-menu QSlider,
+.microphone-menu QSlider {
     border: none;
     background: transparent;
-    margin: 4px 6px;
-    min-height: 16px;
+    margin: 4px 6px 4px 4px;
+    min-height: 18px;
 }
 
-/* Flat Crisp Volume Sliders (Master & Per-App) */
+/* Flat Crisp Volume Sliders (Master & Per-App) - Pure Qt QSS (no !important) */
+.volume-slider::groove,
 .volume-slider::groove:horizontal,
-.audio-menu .app-slider::groove:horizontal {
+.audio-menu QSlider::groove:horizontal,
+.microphone-menu QSlider::groove:horizontal {
     height: 4px;
-    background: #2c2c2c;
+    background: #2e2e2e;
     border: none;
-    border-radius: 0px !important;
+    border-radius: 0px;
 }
 
+.volume-slider::sub-page,
 .volume-slider::sub-page:horizontal,
-.audio-menu .app-slider::sub-page:horizontal {
+.audio-menu QSlider::sub-page:horizontal,
+.microphone-menu QSlider::sub-page:horizontal {
     height: 4px;
     background: #ffffff;
     border: none;
-    border-radius: 0px !important;
+    border-radius: 0px;
 }
 
+.volume-slider::add-page,
 .volume-slider::add-page:horizontal,
-.audio-menu .app-slider::add-page:horizontal {
+.audio-menu QSlider::add-page:horizontal,
+.microphone-menu QSlider::add-page:horizontal {
     height: 4px;
-    background: #2c2c2c;
+    background: #2e2e2e;
     border: none;
-    border-radius: 0px !important;
+    border-radius: 0px;
 }
 
+.volume-slider::handle,
 .volume-slider::handle:horizontal,
-.audio-menu .app-slider::handle:horizontal {
+.audio-menu QSlider::handle:horizontal,
+.microphone-menu QSlider::handle:horizontal {
     background: #ffffff;
-    border: 1px solid #0e0e0e;
+    border: 1px solid #0f0f0f;
     width: 10px;
     height: 14px;
-    margin: -5px 0;
-    border-radius: 0px !important;
+    margin: -5px 0px;
+    border-radius: 0px;
 }
 
+.volume-slider::handle:hover,
 .volume-slider::handle:horizontal:hover,
-.audio-menu .app-slider::handle:horizontal:hover {
-    background: #e0e0e0;
+.audio-menu QSlider::handle:horizontal:hover,
+.microphone-menu QSlider::handle:horizontal:hover {
+    background: #d8d8d8;
     border: 1px solid #ffffff;
 }
 
@@ -392,18 +413,18 @@
 .audio-menu .toggle-apps,
 .microphone-menu .mute-button,
 .microphone-menu .unmute-button {
-    background-color: #1c1c1c;
-    border: 1px solid #2e2e2e;
+    background-color: #1f1f1f;
+    border: 1px solid #333333;
     color: #e0e0e0;
-    font-family: var(--icons-font);
-    font-size: 13px;
-    min-width: 28px;
-    min-height: 28px;
-    max-width: 28px;
-    max-height: 28px;
-    padding: 0;
-    margin: 0;
-    border-radius: 0px !important;
+    font-family: "Segoe Fluent Icons";
+    font-size: 11px;
+    min-width: 26px;
+    min-height: 26px;
+    max-width: 26px;
+    max-height: 26px;
+    padding: 0px;
+    margin: 0px;
+    border-radius: 0px;
 }
 
 .audio-menu .mute-button:hover,
@@ -411,8 +432,8 @@
 .audio-menu .toggle-apps:hover,
 .microphone-menu .mute-button:hover,
 .microphone-menu .unmute-button:hover {
-    background-color: #2b2b2b;
-    border-color: #4a4a4a;
+    background-color: #2c2c2c;
+    border-color: #555555;
     color: #ffffff;
 }
 
@@ -427,26 +448,28 @@
 .microphone-menu .microphone-container {
     background-color: transparent;
     border: none;
-    padding: 2px 0;
+    padding: 0px;
+    margin: 0px;
 }
 
 .audio-menu .audio-container .device,
 .microphone-menu .microphone-container .device {
-    background-color: transparent;
-    border: 1px solid transparent;
+    background-color: #131313;
+    border: 1px solid #1e1e1e;
     border-left: 2px solid transparent;
     color: #c8c8c8;
-    padding: 7px 10px;
-    margin: 2px 0;
+    padding: 8px 10px;
+    margin: 2px 0px;
     font-size: 12px;
     font-weight: 500;
     text-align: left;
-    border-radius: 0px !important;
+    qproperty-alignment: 'AlignLeft | AlignVCenter';
+    border-radius: 0px;
 }
 
 .audio-menu .audio-container .device.selected,
 .microphone-menu .microphone-container .device.selected {
-    background-color: #1e1e1e;
+    background-color: #202020;
     border: 1px solid #303030;
     border-left: 2px solid #ffffff;
     color: #ffffff;
@@ -455,16 +478,16 @@
 
 .audio-menu .audio-container .device:hover,
 .microphone-menu .microphone-container .device:hover {
-    background-color: #242424;
-    border-color: #383838;
+    background-color: #262626;
+    border-color: #3a3a3a;
     color: #ffffff;
 }
 
 /* Per-Application Volume Mixer Section */
 .audio-menu .apps-container {
-    background-color: #121212;
-    border: 1px solid #242424;
-    padding: 6px;
+    background-color: #141414;
+    border: 1px solid #262626;
+    padding: 8px;
     margin-top: 6px;
 }
 
@@ -472,7 +495,7 @@
     background-color: transparent;
     border: none;
     padding: 4px 2px;
-    margin: 2px 0;
+    margin: 2px 0px;
 }
 
 .audio-menu .apps-container .app-volume .app-icon-container {
@@ -483,7 +506,7 @@
     margin-right: 6px;
     background-color: #1c1c1c;
     border: 1px solid #2a2a2a;
-    border-radius: 0px !important;
+    border-radius: 0px;
 }
 
 .audio-menu .apps-container .app-volume .app-label,

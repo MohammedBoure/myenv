@@ -168,8 +168,8 @@ widgets:
   traffic:
     type: yasb.traffic.TrafficWidget
     options:
-      label: "<span>\uDB80\uDF3D</span>"
-      label_alt: "<span>\uDB80\uDF3D</span>  \uDB80\uDF35 {download_speed}  \uDB80\uDF36 {upload_speed}"
+      label: "<span>\uE8CB</span>"
+      label_alt: "<span>\uE8CB</span>  ↓ {download_speed}  ↑ {upload_speed}"
       update_interval: 1000
       callbacks:
         on_left: toggle_label
