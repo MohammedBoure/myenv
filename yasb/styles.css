@@ -298,34 +298,207 @@
     background-color: rgba(255, 255, 255, 0.10);
 }
 
-/* Audio & Microphone Menus */
+/* Traffic Widget - Icon-only default, expands on click */
+.traffic-widget {
+    padding: 2px 8px;
+}
+
+.traffic-widget .icon {
+    padding-right: 0px;
+}
+
+/* Volume Widget Bar States */
+.volume-widget .icon {
+    padding-right: 0px;
+}
+
+.volume-widget .icon.muted,
+.volume-widget .label.muted {
+    color: #707070;
+}
+
+/* Audio & Microphone Menus - Fast Sharp Obsidian Dark Theme */
 .audio-menu,
 .microphone-menu {
-    background-color: var(--yasb-popup-bg);
-    min-width: 310px;
-    border: 1px solid var(--yasb-bar-border);
+    background-color: #0e0e0e;
+    min-width: 320px;
+    max-width: 360px;
+    padding: 8px;
+    border: 1px solid #2e2e2e;
     border-radius: 0px !important;
+}
+
+/* Master Volume Slider Row */
+.audio-menu .system-volume-container,
+.microphone-menu .system-volume-container {
+    background-color: #151515;
+    border: 1px solid #242424;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+}
+
+.audio-menu .system-volume-container .volume-slider,
+.microphone-menu .system-volume-container .volume-slider {
+    border: none;
+    background: transparent;
+    margin: 4px 6px;
+    min-height: 16px;
+}
+
+/* Flat Crisp Volume Sliders (Master & Per-App) */
+.volume-slider::groove:horizontal,
+.audio-menu .app-slider::groove:horizontal {
+    height: 4px;
+    background: #2c2c2c;
+    border: none;
+    border-radius: 0px !important;
+}
+
+.volume-slider::sub-page:horizontal,
+.audio-menu .app-slider::sub-page:horizontal {
+    height: 4px;
+    background: #ffffff;
+    border: none;
+    border-radius: 0px !important;
+}
+
+.volume-slider::add-page:horizontal,
+.audio-menu .app-slider::add-page:horizontal {
+    height: 4px;
+    background: #2c2c2c;
+    border: none;
+    border-radius: 0px !important;
+}
+
+.volume-slider::handle:horizontal,
+.audio-menu .app-slider::handle:horizontal {
+    background: #ffffff;
+    border: 1px solid #0e0e0e;
+    width: 10px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 0px !important;
+}
+
+.volume-slider::handle:horizontal:hover,
+.audio-menu .app-slider::handle:horizontal:hover {
+    background: #e0e0e0;
+    border: 1px solid #ffffff;
+}
+
+/* Audio Menu Mute / Unmute & Toggle-Apps Buttons */
+.audio-menu .mute-button,
+.audio-menu .unmute-button,
+.audio-menu .toggle-apps,
+.microphone-menu .mute-button,
+.microphone-menu .unmute-button {
+    background-color: #1c1c1c;
+    border: 1px solid #2e2e2e;
+    color: #e0e0e0;
+    font-family: var(--icons-font);
+    font-size: 13px;
+    min-width: 28px;
+    min-height: 28px;
+    max-width: 28px;
+    max-height: 28px;
+    padding: 0;
+    margin: 0;
+    border-radius: 0px !important;
+}
+
+.audio-menu .mute-button:hover,
+.audio-menu .unmute-button:hover,
+.audio-menu .toggle-apps:hover,
+.microphone-menu .mute-button:hover,
+.microphone-menu .unmute-button:hover {
+    background-color: #2b2b2b;
+    border-color: #4a4a4a;
+    color: #ffffff;
+}
+
+.audio-menu .toggle-apps.expanded {
+    background-color: #ffffff;
+    border-color: #ffffff;
+    color: #000000;
+}
+
+/* Output / Input Device List */
+.audio-menu .audio-container,
+.microphone-menu .microphone-container {
+    background-color: transparent;
+    border: none;
+    padding: 2px 0;
 }
 
 .audio-menu .audio-container .device,
 .microphone-menu .microphone-container .device {
     background-color: transparent;
-    border: none;
-    padding: 6px 8px;
+    border: 1px solid transparent;
+    border-left: 2px solid transparent;
+    color: #c8c8c8;
+    padding: 7px 10px;
     margin: 2px 0;
     font-size: 12px;
+    font-weight: 500;
+    text-align: left;
     border-radius: 0px !important;
 }
 
 .audio-menu .audio-container .device.selected,
 .microphone-menu .microphone-container .device.selected {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: #1e1e1e;
+    border: 1px solid #303030;
     border-left: 2px solid #ffffff;
+    color: #ffffff;
+    font-weight: 600;
 }
 
 .audio-menu .audio-container .device:hover,
 .microphone-menu .microphone-container .device:hover {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: #242424;
+    border-color: #383838;
+    color: #ffffff;
+}
+
+/* Per-Application Volume Mixer Section */
+.audio-menu .apps-container {
+    background-color: #121212;
+    border: 1px solid #242424;
+    padding: 6px;
+    margin-top: 6px;
+}
+
+.audio-menu .apps-container .app-volume {
+    background-color: transparent;
+    border: none;
+    padding: 4px 2px;
+    margin: 2px 0;
+}
+
+.audio-menu .apps-container .app-volume .app-icon-container {
+    min-width: 24px;
+    min-height: 24px;
+    max-width: 24px;
+    max-height: 24px;
+    margin-right: 6px;
+    background-color: #1c1c1c;
+    border: 1px solid #2a2a2a;
+    border-radius: 0px !important;
+}
+
+.audio-menu .apps-container .app-volume .app-label,
+.audio-menu .apps-container .app-volume .app-name {
+    color: #e5e5e5;
+    font-size: 11px;
+    font-weight: 600;
+    margin-bottom: 2px;
+}
+
+.audio-menu .apps-container .app-volume .app-slider {
+    border: none;
+    background: transparent;
+    margin: 2px 4px;
+    min-height: 14px;
 }
 
 /* CPU & Memory Popups */

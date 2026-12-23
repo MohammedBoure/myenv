@@ -104,14 +104,14 @@ widgets:
         on_left: toggle_volume_menu
         on_right: toggle_mute
       audio_menu:
-        blur: true
-        round_corners: true
+        blur: false
+        round_corners: false
         round_corners_type: normal
-        border_color: system
+        border_color: None
         alignment: right
         direction: down
         show_apps: true
-        show_app_labels: false
+        show_app_labels: true
         show_app_icons: true
         show_apps_expanded: false
         app_icons:
@@ -168,9 +168,13 @@ widgets:
   traffic:
     type: yasb.traffic.TrafficWidget
     options:
-      label: "<span>\uDB80\uDF3D</span> \uDB80\uDF35 {download_speed}  \uDB80\uDF36 {upload_speed}"
-      label_alt: "<span>\uDB80\uDF3D</span> Down: {download_speed} | Up: {upload_speed} | Today: {today_downloaded}"
+      label: "<span>\uDB80\uDF3D</span>"
+      label_alt: "<span>\uDB80\uDF3D</span>  \uDB80\uDF35 {download_speed}  \uDB80\uDF36 {upload_speed}"
       update_interval: 1000
+      callbacks:
+        on_left: toggle_label
+        on_middle: do_nothing
+        on_right: do_nothing
   cpu:
     type: yasb.cpu.CpuWidget
     options:

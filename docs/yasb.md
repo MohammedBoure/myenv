@@ -23,11 +23,11 @@ A lightweight, customized top status bar designed with a Classic Sharp Obsidian 
 3. **Translator Widget**:
    - Live English -> Arabic selection translation with left/right/middle click actions.
 4. **System & Monitor Widgets**:
-   - **Traffic Widget**: Live download and upload speed (`Down / Up`).
+   - **Traffic Widget**: Icon-only by default; left-click toggles live download and upload speed (`Down / Up`) in place.
    - **CPU Widget**: Total CPU usage percentage + current frequency (MHz).
    - **GPU Widget**: GPU usage percentage + temperature + VRAM (`mem_used / mem_total`).
    - **RAM Memory Widget**: RAM usage percentage + GB used from total (`virtual_mem_percent%`).
-   - **Audio, Mic, Notifications & Clock**: Master volume controls, media popups, date & clock.
+   - **Audio, Mic, Notifications & Clock**: Fast sharp Obsidian Dark volume popup (`blur: false`, `round_corners: false`, flat high-contrast sliders, device switcher, expandable per-app mixer with labels & icons), media popups, date & clock.
 
 ---
 
