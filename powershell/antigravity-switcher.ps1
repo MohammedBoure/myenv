@@ -209,22 +209,35 @@ function Invoke-AgyInstance {
     # CASE 1: Logout / Reset
     # =========================================================================
     if ($isLogoutRequest) {
+        $slotEmail = $null
         if (Test-Path -LiteralPath $tokenFile) {
+            $rawLogoutToken = Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue
+            $slotEmail = Get-AgyTokenEmail $rawLogoutToken
             Remove-Item -LiteralPath $tokenFile -Force -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $legacyTokenFile) {
             Remove-Item -LiteralPath $legacyTokenFile -Force -ErrorAction SilentlyContinue
         }
-        $mutex = $null
-        $hasLock = $false
-        try {
-            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-            try { $hasLock = $mutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
-            [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
-            Start-Sleep -Milliseconds 100
-        } finally {
-            if ($hasLock -and $null -ne $mutex) { $mutex.ReleaseMutex() }
-            if ($null -ne $mutex) { $mutex.Dispose() }
+        # Only clear the active Credential Manager entry if it belongs to this slot
+        # so logging out agy<N> never wipes plain 'agy' or another slot's session.
+        if ($slotEmail) {
+            $mutex = $null
+            $hasLock = $false
+            try {
+                $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+                try { $hasLock = $mutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+                $activeCred = [AgyCredVault]::Read("gemini:antigravity")
+                if (-not [string]::IsNullOrWhiteSpace($activeCred)) {
+                    $activeEmail = Get-AgyTokenEmail $activeCred
+                    if ($activeEmail -and ($activeEmail -ieq $slotEmail)) {
+                        [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
+            } finally {
+                if ($hasLock -and $null -ne $mutex) { $mutex.ReleaseMutex() }
+                if ($null -ne $mutex) { $mutex.Dispose() }
+            }
         }
         Write-Host "[$slotName] Logged out successfully. Slot $Index credentials cleared." -ForegroundColor Green
         Write-Host "[$slotName] Run '$slotName' or '$slotName login' to connect a new Google Account." -ForegroundColor Cyan
@@ -252,11 +265,14 @@ function Invoke-AgyInstance {
         Write-Host "[$slotName] Opening Antigravity CLI for Google Authentication..." -ForegroundColor Cyan
         Write-Host "[$slotName] >>> IMPORTANT: In your browser, choose 'Use another account' to connect the distinct Gmail for $slotName! <<<" -ForegroundColor Magenta
 
+        # Save the previous Credential Manager session (e.g. plain 'agy') so it is restored on exit
+        $origCred = $null
         $mutex = $null
         $hasLock = $false
         try {
             $mutex = New-Object System.Threading.Mutex($false, $mutexName)
             try { $hasLock = $mutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
+            $origCred = [AgyCredVault]::Read("gemini:antigravity")
             [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
             Start-Sleep -Milliseconds 150
         } finally {
@@ -264,9 +280,10 @@ function Invoke-AgyInstance {
             if ($null -ne $mutex) { $mutex.Dispose() }
         }
 
-        # Run agy.exe with isolated USERPROFILE
+        # Run agy.exe with isolated USERPROFILE and always restore previous credential on exit
         $origUserProfile = $env:USERPROFILE
         $origHome = $env:HOME
+        $capturedToken = $null
         try {
             $env:USERPROFILE = $instanceDir
             $env:HOME = $instanceDir
@@ -278,10 +295,26 @@ function Invoke-AgyInstance {
         } finally {
             $env:USERPROFILE = $origUserProfile
             $env:HOME = $origHome
+
+            # Capture newly created credential and restore the previous global credential
+            $restoreMutex = $null
+            $restoreLock = $false
+            try {
+                $restoreMutex = New-Object System.Threading.Mutex($false, $mutexName)
+                try { $restoreLock = $restoreMutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $restoreLock = $true }
+                $capturedToken = [AgyCredVault]::Read("gemini:antigravity")
+                if (-not [string]::IsNullOrWhiteSpace($origCred)) {
+                    [AgyCredVault]::Write("gemini:antigravity", "antigravity", $origCred) | Out-Null
+                } else {
+                    [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
+                }
+            } finally {
+                if ($restoreLock -and $null -ne $restoreMutex) { $restoreMutex.ReleaseMutex() }
+                if ($null -ne $restoreMutex) { $restoreMutex.Dispose() }
+            }
         }
 
-        # Capture newly created credential from Credential Manager
-        $capturedToken = [AgyCredVault]::Read("gemini:antigravity")
+        # Persist captured credential for this slot
         if (-not [string]::IsNullOrWhiteSpace($capturedToken)) {
             $parentTokenDir = Split-Path $legacyTokenFile
             if (-not (Test-Path -LiteralPath $parentTokenDir)) {
@@ -327,6 +360,7 @@ function Invoke-AgyInstance {
     # =========================================================================
     # CASE 3: Normal Execution with Saved Token
     # =========================================================================
+    $origCred = $null
     $mutex = $null
     $hasLock = $false
 
@@ -342,6 +376,9 @@ function Invoke-AgyInstance {
             Write-Error "[$slotName] Timeout: Unable to acquire credential lock ($mutexName) within 5000 ms."
             return 1
         }
+
+        # Save previous Credential Manager session (e.g. plain 'agy') before switching
+        $origCred = [AgyCredVault]::Read("gemini:antigravity")
 
         # Restore UTF-8 token into Credential Manager
         $writeSuccess = [AgyCredVault]::Write("gemini:antigravity", "antigravity", $token)
@@ -364,7 +401,7 @@ function Invoke-AgyInstance {
         Write-Host "[$slotName] Account: $email" -ForegroundColor Cyan
     }
 
-    # Execute agy.exe with isolated USERPROFILE
+    # Execute agy.exe with isolated USERPROFILE and always restore previous credential on exit
     $origUserProfile = $env:USERPROFILE
     $origHome = $env:HOME
 
@@ -385,15 +422,39 @@ function Invoke-AgyInstance {
     } finally {
         $env:USERPROFILE = $origUserProfile
         $env:HOME = $origHome
-    }
 
-    # Synchronize session token if refreshed during execution
-    $currentCred = [AgyCredVault]::Read("gemini:antigravity")
-    if (-not [string]::IsNullOrWhiteSpace($currentCred)) {
-        $currentEmail = Get-AgyTokenEmail $currentCred
-        if ($currentEmail -and $email -and ($currentEmail -ieq $email) -and ($currentCred.Trim() -ne $token.Trim())) {
-            [System.IO.File]::WriteAllText($tokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
-            [System.IO.File]::WriteAllText($legacyTokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
+        # Synchronize refreshed slot token (if any) and restore the previous global credential
+        $restoreMutex = $null
+        $restoreLock = $false
+        try {
+            $restoreMutex = New-Object System.Threading.Mutex($false, $mutexName)
+            try {
+                $restoreLock = $restoreMutex.WaitOne(5000, $false)
+            } catch [System.Threading.AbandonedMutexException] {
+                $restoreLock = $true
+            }
+
+            $currentCred = [AgyCredVault]::Read("gemini:antigravity")
+            if (-not [string]::IsNullOrWhiteSpace($currentCred)) {
+                $currentEmail = Get-AgyTokenEmail $currentCred
+                if ($currentEmail -and $email -and ($currentEmail -ieq $email) -and ($currentCred.Trim() -ne $token.Trim())) {
+                    [System.IO.File]::WriteAllText($tokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
+                    [System.IO.File]::WriteAllText($legacyTokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
+                }
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($origCred)) {
+                [AgyCredVault]::Write("gemini:antigravity", "antigravity", $origCred) | Out-Null
+            } else {
+                [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
+            }
+        } finally {
+            if ($restoreLock -and $null -ne $restoreMutex) {
+                $restoreMutex.ReleaseMutex()
+            }
+            if ($null -ne $restoreMutex) {
+                $restoreMutex.Dispose()
+            }
         }
     }
 }
@@ -796,10 +857,138 @@ function Get-AgyUsageReport {
     }
 }
 
+function Get-AgySessionList {
+    param(
+        [string]$TargetSlot,
+        [int]$Limit = 25,
+        [switch]$All,
+        [switch]$NoPrompt
+    )
+
+    $realUserProfile = [Environment]::GetFolderPath('UserProfile')
+    $instancesRoot = Join-Path $realUserProfile ".gemini\instances"
+
+    $normalizedFilter = $null
+    if (-not [string]::IsNullOrWhiteSpace($TargetSlot)) {
+        if ($TargetSlot -match '^(main|default|agy)$') {
+            $normalizedFilter = 'agy'
+        } elseif ($TargetSlot -match '^agy(\d+)$') {
+            $normalizedFilter = "agy$($Matches[1])"
+        } elseif ($TargetSlot -match '^(\d+)$') {
+            $normalizedFilter = "agy$($Matches[1])"
+        } else {
+            Write-Warning "Unknown slot filter '$TargetSlot'. Showing all slots."
+        }
+    }
+
+    $sources = @()
+    $mainConvDir = Join-Path $realUserProfile ".gemini\antigravity-cli\conversations"
+    if ((-not $normalizedFilter -or $normalizedFilter -eq 'agy') -and (Test-Path -LiteralPath $mainConvDir)) {
+        $sources += [PSCustomObject]@{ Slot = 'agy'; Index = $null; ConvDir = $mainConvDir }
+    }
+
+    if (Test-Path -LiteralPath $instancesRoot) {
+        Get-ChildItem -LiteralPath $instancesRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^agy(\d+)$' } |
+            Sort-Object { [int]($_.Name -replace '^agy', '') } |
+            ForEach-Object {
+                $slotName = $_.Name
+                $idx = [int]($slotName -replace '^agy', '')
+                $convDir = Join-Path $_.FullName ".gemini\antigravity-cli\conversations"
+                if ((-not $normalizedFilter -or $normalizedFilter -eq $slotName) -and (Test-Path -LiteralPath $convDir)) {
+                    $sources += [PSCustomObject]@{ Slot = $slotName; Index = $idx; ConvDir = $convDir }
+                }
+            }
+    }
+
+    $items = @()
+    foreach ($src in $sources) {
+        Get-ChildItem -LiteralPath $src.ConvDir -Filter '*.db' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $sessionId = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
+            $sizeKb = [Math]::Round($_.Length / 1KB, 1)
+            $sizeText = if ($_.Length -ge 1MB) {
+                "{0:N1} MB" -f ($_.Length / 1MB)
+            } else {
+                "{0:N0} KB" -f $sizeKb
+            }
+            $resumeCmd = "$($src.Slot) -r $sessionId"
+            $items += [PSCustomObject]@{
+                Slot         = $src.Slot
+                Index        = $src.Index
+                SessionId    = $sessionId
+                LastModified = $_.LastWriteTime
+                Size         = $sizeText
+                ResumeCmd    = $resumeCmd
+            }
+        }
+    }
+
+    $items = @($items | Sort-Object LastModified -Descending)
+    $totalCount = $items.Count
+
+    if ($totalCount -eq 0) {
+        Write-Host "No saved conversations found." -ForegroundColor Yellow
+        return
+    }
+
+    $shown = if ($All -or $Limit -le 0 -or $totalCount -le $Limit) {
+        $items
+    } else {
+        @($items | Select-Object -First $Limit)
+    }
+
+    $rows = @()
+    for ($i = 0; $i -lt $shown.Count; $i++) {
+        $entry = $shown[$i]
+        $rows += [PSCustomObject]@{
+            '#'          = $i + 1
+            Slot         = $entry.Slot
+            SessionId    = $entry.SessionId
+            LastModified = $entry.LastModified.ToString('yyyy-MM-dd HH:mm')
+            Size         = $entry.Size
+            Resume       = $entry.ResumeCmd
+        }
+    }
+
+    Write-Host "`n==========================================================================================================" -ForegroundColor Cyan
+    Write-Host "                       Saved Antigravity Sessions ($($shown.Count) of $totalCount) - agys -s" -ForegroundColor Cyan
+    Write-Host "==========================================================================================================" -ForegroundColor Cyan
+    $rows | Format-Table -AutoSize
+    if ($shown.Count -lt $totalCount) {
+        Write-Host "[Tip] Showing latest $($shown.Count) of $totalCount. Use 'agys -s -all' to show all, or 'agys -s <slot>' (e.g. main, agy3)." -ForegroundColor DarkGray
+    } else {
+        Write-Host "[Tip] Filter by slot with 'agys -s main' or 'agys -s agy3'. Resume directly with the command above." -ForegroundColor DarkGray
+    }
+
+    if ($NoPrompt -or [Console]::IsInputRedirected) {
+        return
+    }
+
+    $choice = Read-Host "Enter # to resume session (or press Enter to exit)"
+    if ([string]::IsNullOrWhiteSpace($choice)) {
+        return
+    }
+    $parsedNum = 0
+    if (-not [int]::TryParse($choice.Trim(), [ref]$parsedNum) -or $parsedNum -lt 1 -or $parsedNum -gt $shown.Count) {
+        Write-Host "Invalid selection: $choice" -ForegroundColor Red
+        return
+    }
+
+    $selected = $shown[$parsedNum - 1]
+    Write-Host "Resuming $($selected.ResumeCmd) ..." -ForegroundColor Green
+    if ($null -eq $selected.Index) {
+        & agy.exe -r $selected.SessionId
+    } else {
+        Invoke-AgyInstance -Index $selected.Index -ArgsList @('-r', $selected.SessionId)
+    }
+}
+
 function global:agys {
     param(
         [Alias('u')]
         [switch]$Usage,
+        [Alias('s')]
+        [switch]$Sessions,
         [Parameter(Position = 0)]
         [string]$Action = "list",
         [Parameter(Position = 1)]
@@ -807,6 +996,31 @@ function global:agys {
         [Parameter(ValueFromRemainingArguments = $true)]
         [string[]]$RemainingArgs
     )
+
+    if ($Sessions -or $Action -in @('-s', '--sessions', 'sessions', 'session', 'resume')) {
+        $showAll = $false
+        $noPrompt = $false
+        $slotFilter = $null
+        $checkList = @()
+        if ($Sessions) {
+            if ($Action -and $Action -ne 'list') { $checkList += $Action }
+            if ($Target) { $checkList += $Target }
+        } else {
+            if ($Target) { $checkList += $Target }
+        }
+        if ($RemainingArgs) { $checkList += $RemainingArgs }
+        foreach ($arg in $checkList) {
+            if ($arg -in @('-all', '--all', 'all', '-a')) {
+                $showAll = $true
+            } elseif ($arg -in @('-noprompt', '--no-prompt', '-n')) {
+                $noPrompt = $true
+            } elseif ($arg -match '^(main|default|agy|\d+|agy\d+)$') {
+                $slotFilter = $arg
+            }
+        }
+        Get-AgySessionList -TargetSlot $slotFilter -All:$showAll -NoPrompt:$noPrompt
+        return
+    }
 
     if ($Usage -or $Action -in @('-u', '--usage', 'usage', '-quota', '--quota', 'quota')) {
         $forceRefresh = $false
@@ -877,12 +1091,22 @@ function global:agys {
     }
 
     Write-Host "Unknown agys command: $Action" -ForegroundColor Red
-    Write-Host "Usage: agys [-l] | agys login <N> | agys logout <N> | agys rm <N> | agys run <N>" -ForegroundColor Gray
+    Write-Host "Usage: agys [-l] | agys -s [main|N] [-all] | agys -u [N] [-f] | agys login <N> | agys logout <N> | agys rm <N> | agys run <N>" -ForegroundColor Gray
 }
 
 # Aliases
 Set-Alias -Name agy-list -Value agys -Option AllScope -ErrorAction SilentlyContinue
 Set-Alias -Name agy-accounts -Value agys -Option AllScope -ErrorAction SilentlyContinue
+
+function global:agy-sessions {
+    param(
+        [Parameter(Position = 0)]
+        [string]$Slot,
+        [switch]$All,
+        [switch]$NoPrompt
+    )
+    Get-AgySessionList -TargetSlot $Slot -All:$All -NoPrompt:$NoPrompt
+}
 
 function global:agy-login {
     param([Parameter(Mandatory = $true, Position = 0)][int]$AccountIndex)
