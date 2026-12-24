@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # Antigravity Multi-Account & Multi-Instance Switcher (agys)
 # Centralized MyEnv Module - Full Isolation Architecture
 # ==============================================================================
@@ -881,10 +881,25 @@ function Get-AgySessionList {
         }
     }
 
+    # Resolve account emails (display only — never prints token contents)
+    $slotEmails = @{}
+    try {
+        $activeCred = [AgyCredVault]::Read('gemini:antigravity')
+        if (-not [string]::IsNullOrWhiteSpace($activeCred)) {
+            $mainEmail = Get-AgyTokenEmail $activeCred
+            if ($mainEmail) { $slotEmails['agy'] = $mainEmail }
+        }
+    } catch {}
+    if (-not $slotEmails.ContainsKey('agy')) { $slotEmails['agy'] = '(default)' }
+
     $sources = @()
-    $mainConvDir = Join-Path $realUserProfile ".gemini\antigravity-cli\conversations"
+    $summaryDbs = @()
+    $mainCliDir = Join-Path $realUserProfile ".gemini\antigravity-cli"
+    $mainConvDir = Join-Path $mainCliDir "conversations"
+    $mainSummaryDb = Join-Path $mainCliDir "conversation_summaries.db"
+    if (Test-Path -LiteralPath $mainSummaryDb) { $summaryDbs += $mainSummaryDb }
     if ((-not $normalizedFilter -or $normalizedFilter -eq 'agy') -and (Test-Path -LiteralPath $mainConvDir)) {
-        $sources += [PSCustomObject]@{ Slot = 'agy'; Index = $null; ConvDir = $mainConvDir }
+        $sources += [PSCustomObject]@{ Slot = 'agy'; Index = $null; Email = $slotEmails['agy']; ConvDir = $mainConvDir }
     }
 
     if (Test-Path -LiteralPath $instancesRoot) {
@@ -894,36 +909,127 @@ function Get-AgySessionList {
             ForEach-Object {
                 $slotName = $_.Name
                 $idx = [int]($slotName -replace '^agy', '')
-                $convDir = Join-Path $_.FullName ".gemini\antigravity-cli\conversations"
+                $slotCliDir = Join-Path $_.FullName ".gemini\antigravity-cli"
+                $convDir = Join-Path $slotCliDir "conversations"
+                $summaryDb = Join-Path $slotCliDir "conversation_summaries.db"
+                if (Test-Path -LiteralPath $summaryDb) { $summaryDbs += $summaryDb }
+
+                $email = '-'
+                $tokPath = Join-Path $_.FullName "token.json"
+                if (-not (Test-Path -LiteralPath $tokPath)) {
+                    $tokPath = Join-Path $realUserProfile ".gemini\tokens\$slotName.token"
+                }
+                if (Test-Path -LiteralPath $tokPath) {
+                    $rawTok = Get-Content -LiteralPath $tokPath -Raw -ErrorAction SilentlyContinue
+                    $parsedEmail = Get-AgyTokenEmail $rawTok
+                    if ($parsedEmail) { $email = $parsedEmail }
+                }
+                $slotEmails[$slotName] = $email
+
                 if ((-not $normalizedFilter -or $normalizedFilter -eq $slotName) -and (Test-Path -LiteralPath $convDir)) {
-                    $sources += [PSCustomObject]@{ Slot = $slotName; Index = $idx; ConvDir = $convDir }
+                    $sources += [PSCustomObject]@{ Slot = $slotName; Index = $idx; Email = $email; ConvDir = $convDir }
                 }
             }
+    }
+
+    # Read conversation titles & parent IDs (read-only) from conversation_summaries.db via python
+    $metaMap = @{}
+    if ($summaryDbs.Count -gt 0 -and (Get-Command python -ErrorAction SilentlyContinue)) {
+        $pyScript = @'
+import sys, sqlite3, json
+out = {}
+for db in sys.argv[1:]:
+    try:
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        for cid, title, parent in c.execute("SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries"):
+            t = (title or "").strip()
+            p = (parent or "").strip()
+            if cid not in out or (not out[cid][0] and t):
+                out[cid] = [t, p]
+        c.close()
+    except Exception:
+        pass
+sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+'@
+        try {
+            $jsonBytes = $null
+            $prevEnc = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+            try {
+                $rawJson = $pyScript | & python - @summaryDbs 2>$null
+                if ($rawJson) {
+                    $joined = ($rawJson -join "`n")
+                    $parsed = $joined | ConvertFrom-Json -ErrorAction SilentlyContinue
+                    if ($parsed) {
+                        foreach ($prop in $parsed.PSObject.Properties) {
+                            $metaMap[$prop.Name] = $prop.Value
+                        }
+                    }
+                }
+            } finally {
+                [Console]::OutputEncoding = $prevEnc
+            }
+        } catch {}
     }
 
     $items = @()
     foreach ($src in $sources) {
         Get-ChildItem -LiteralPath $src.ConvDir -Filter '*.db' -File -ErrorAction SilentlyContinue | ForEach-Object {
             $sessionId = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
-            $sizeKb = [Math]::Round($_.Length / 1KB, 1)
+            $title = ''
+            $parentId = ''
+            if ($metaMap.ContainsKey($sessionId)) {
+                $meta = $metaMap[$sessionId]
+                $title = [string]$meta[0]
+                $parentId = [string]$meta[1]
+            }
+            # Hide subagent child sessions unless -all is specified
+            if (-not $All -and -not [string]::IsNullOrWhiteSpace($parentId)) {
+                return
+            }
+
             $sizeText = if ($_.Length -ge 1MB) {
                 "{0:N1} MB" -f ($_.Length / 1MB)
             } else {
-                "{0:N0} KB" -f $sizeKb
+                "{0:N0} KB" -f [Math]::Round($_.Length / 1KB, 1)
             }
-            $resumeCmd = "$($src.Slot) -r $sessionId"
+            $displayTitle = if ([string]::IsNullOrWhiteSpace($title)) { "(untitled)" } else { $title }
+            if ($displayTitle.Length -gt 48) { $displayTitle = $displayTitle.Substring(0, 45) + "..." }
+
             $items += [PSCustomObject]@{
                 Slot         = $src.Slot
+                SlotsLabel   = $src.Slot
                 Index        = $src.Index
+                Email        = $src.Email
                 SessionId    = $sessionId
+                Title        = $displayTitle
                 LastModified = $_.LastWriteTime
                 Size         = $sizeText
-                ResumeCmd    = $resumeCmd
+                ResumeCmd    = "$($src.Slot) -r $sessionId"
             }
         }
     }
 
-    $items = @($items | Sort-Object LastModified -Descending)
+    # When listing across all slots (default), deduplicate identical SessionIds keeping newest copy
+    $sortedAll = @($items | Sort-Object LastModified -Descending)
+    if (-not $normalizedFilter -and -not $All) {
+        $byId = [ordered]@{}
+        foreach ($it in $sortedAll) {
+            if (-not $byId.Contains($it.SessionId)) {
+                $byId[$it.SessionId] = $it
+            } else {
+                $existing = $byId[$it.SessionId]
+                $slotList = @($existing.SlotsLabel -split ',\s*')
+                if ($slotList -notcontains $it.Slot) {
+                    $existing.SlotsLabel = "$($existing.SlotsLabel), $($it.Slot)"
+                }
+            }
+        }
+        $items = @($byId.Values)
+    } else {
+        $items = $sortedAll
+    }
+
     $totalCount = $items.Count
 
     if ($totalCount -eq 0) {
@@ -941,12 +1047,12 @@ function Get-AgySessionList {
     for ($i = 0; $i -lt $shown.Count; $i++) {
         $entry = $shown[$i]
         $rows += [PSCustomObject]@{
-            '#'          = $i + 1
-            Slot         = $entry.Slot
-            SessionId    = $entry.SessionId
-            LastModified = $entry.LastModified.ToString('yyyy-MM-dd HH:mm')
-            Size         = $entry.Size
-            Resume       = $entry.ResumeCmd
+            '#'     = $i + 1
+            Slot    = $entry.SlotsLabel
+            Email   = $entry.Email
+            Updated = $entry.LastModified.ToString('yyyy-MM-dd HH:mm')
+            Size    = $entry.Size
+            Title   = $entry.Title
         }
     }
 
@@ -955,9 +1061,9 @@ function Get-AgySessionList {
     Write-Host "==========================================================================================================" -ForegroundColor Cyan
     $rows | Format-Table -AutoSize
     if ($shown.Count -lt $totalCount) {
-        Write-Host "[Tip] Showing latest $($shown.Count) of $totalCount. Use 'agys -s -all' to show all, or 'agys -s <slot>' (e.g. main, agy3)." -ForegroundColor DarkGray
+        Write-Host "[Tip] Showing latest $($shown.Count) unique sessions. Use 'agys -s agy3' for a specific slot, or 'agys -s -all' for all." -ForegroundColor DarkGray
     } else {
-        Write-Host "[Tip] Filter by slot with 'agys -s main' or 'agys -s agy3'. Resume directly with the command above." -ForegroundColor DarkGray
+        Write-Host "[Tip] Filter by slot with 'agys -s main' or 'agys -s agy3'." -ForegroundColor DarkGray
     }
 
     if ($NoPrompt -or [Console]::IsInputRedirected) {
@@ -975,7 +1081,7 @@ function Get-AgySessionList {
     }
 
     $selected = $shown[$parsedNum - 1]
-    Write-Host "Resuming $($selected.ResumeCmd) ..." -ForegroundColor Green
+    Write-Host "Resuming [$($selected.Slot) | $($selected.Email)] $($selected.Title) ..." -ForegroundColor Green
     if ($null -eq $selected.Index) {
         & agy.exe -r $selected.SessionId
     } else {
