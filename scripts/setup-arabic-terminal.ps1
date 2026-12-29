@@ -13,7 +13,8 @@
 #>
 
 param(
-    [switch]$Update
+    [switch]$Update,
+    [string]$SourcePath
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,14 +39,19 @@ if ($Update -or (-not (Test-Path $rtlExe))) {
     $installSuccess = $false
     if ((Get-Command dotnet -ErrorAction SilentlyContinue) -and (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host "Building MyRtlTerminal from source ($repoUrl)..." -ForegroundColor Gray
-        $buildDir = Join-Path $env:TEMP "myrtlterminal-build"
+        $useLocalSource = -not [string]::IsNullOrWhiteSpace($SourcePath) -and (Test-Path (Join-Path $SourcePath "src\RtlTerminal\RtlTerminal.csproj"))
+        $buildDir = if ($useLocalSource) { $SourcePath } else { Join-Path $env:TEMP "myrtlterminal-build" }
         $stageDir = Join-Path $env:TEMP "myrtlterminal-stage"
-        if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (-not $useLocalSource -and (Test-Path $buildDir)) { Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue }
         if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
 
-        git clone --depth 1 $repoUrl $buildDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to clone $repoUrl"
+        if ($useLocalSource) {
+            Write-Host "Building MyRtlTerminal from local source ($buildDir)..." -ForegroundColor Gray
+        } else {
+            git clone --depth 1 $repoUrl $buildDir
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to clone $repoUrl"
+            }
         }
 
         dotnet publish (Join-Path $buildDir "src\RtlTerminal\RtlTerminal.csproj") `
@@ -57,13 +63,45 @@ if ($Update -or (-not (Test-Path $rtlExe))) {
             --nologo -v q
 
         if (($LASTEXITCODE -eq 0) -and (Test-Path (Join-Path $stageDir "RtlTerminal.exe"))) {
-            Get-ChildItem -Path $rtlDir -Force | Where-Object { $_.Name -ne "README.md" } | Remove-Item -Recurse -Force
-            Copy-Item -Path (Join-Path $stageDir "*") -Destination $rtlDir -Recurse -Force
+            # Clean up any leftover .old files from previous in-place updates
+            Get-ChildItem -Path $rtlDir -Recurse -Force -Filter "*.old" -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+            }
+
+            # Copy staged output, renaming locked files (when RtlTerminal is running) instead of failing
+            $oldSuffix = ".$(Get-Date -Format 'yyyyMMddHHmmss').old"
+            $stagedFiles = Get-ChildItem -Path $stageDir -Recurse -File
+            $renamedCount = 0
+            foreach ($file in $stagedFiles) {
+                $relPath = $file.FullName.Substring($stageDir.Length).TrimStart('\', '/')
+                $destPath = Join-Path $rtlDir $relPath
+                $destParent = Split-Path -Parent $destPath
+                if (-not (Test-Path $destParent)) {
+                    New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+                }
+                try {
+                    Copy-Item -Path $file.FullName -Destination $destPath -Force -ErrorAction Stop
+                } catch {
+                    if (Test-Path $destPath) {
+                        Rename-Item -Path $destPath -NewName ("{0}{1}" -f (Split-Path -Leaf $destPath), $oldSuffix) -Force -ErrorAction Stop
+                        Copy-Item -Path $file.FullName -Destination $destPath -Force -ErrorAction Stop
+                        $renamedCount++
+                    } else {
+                        throw
+                    }
+                }
+            }
             $installSuccess = $true
-            Write-Host "[+] Built and deployed MyRtlTerminal from source successfully." -ForegroundColor Green
+            if ($renamedCount -gt 0) {
+                Write-Host "[+] Built and deployed MyRtlTerminal ($renamedCount locked file(s) swapped for next launch; restart open RtlTerminal windows to apply)." -ForegroundColor Green
+            } else {
+                Write-Host "[+] Built and deployed MyRtlTerminal from source successfully." -ForegroundColor Green
+            }
         }
 
-        Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $useLocalSource) {
+            Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
