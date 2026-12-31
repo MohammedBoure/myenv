@@ -93,23 +93,13 @@ if (-not ('AgyCredVault' -as [type])) {
     Add-Type -TypeDefinition $agyVaultDefinition -Language CSharp
 }
 
-function Get-AgyTokenEmail {
-    param([string]$TokenJson)
-    if ([string]::IsNullOrWhiteSpace($TokenJson)) { return $null }
-    try {
-        $parsed = $TokenJson | ConvertFrom-Json
-        if ($parsed.id_token) {
-            $parts = $parsed.id_token.Split('.')
-            if ($parts.Length -ge 2) {
-                $payload = $parts[1]
-                while ($payload.Length % 4 -ne 0) { $payload += "=" }
-                $payload = $payload.Replace('-', '+').Replace('_', '/')
-                $jwtObj = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payload)) | ConvertFrom-Json
-                if ($jwtObj.email) { return $jwtObj.email }
-            }
-        }
-    } catch {}
-    return $null
+# Load modular complete credential & session isolation engine (legacy + unified + concurrency)
+$agyCredIsoPath = Join-Path $PSScriptRoot "antigravity-cred-isolation.ps1"
+if (-not (Test-Path -LiteralPath $agyCredIsoPath)) {
+    $agyCredIsoPath = "$env:USERPROFILE\Documents\myenv\powershell\antigravity-cred-isolation.ps1"
+}
+if (Test-Path -LiteralPath $agyCredIsoPath) {
+    . $agyCredIsoPath
 }
 
 function Initialize-AgyInstance {
@@ -118,7 +108,7 @@ function Initialize-AgyInstance {
         [int]$Index
     )
 
-    $realUserProfile = [Environment]::GetFolderPath('UserProfile')
+    $realUserProfile = Get-AgyRealUserProfile
     $instancesRoot = Join-Path $realUserProfile ".gemini\instances"
     $instanceDir = Join-Path $instancesRoot "agy$Index"
     $geminiDir = Join-Path $instanceDir ".gemini"
@@ -127,6 +117,8 @@ function Initialize-AgyInstance {
     $tokensDir = Join-Path $realUserProfile ".gemini\tokens"
     $legacyToken = Join-Path $tokensDir "agy$Index.token"
     $instanceToken = Join-Path $instanceDir "token.json"
+    $legacyUnifiedToken = Join-Path $tokensDir "agy$Index.unified.token"
+    $instanceUnifiedToken = Join-Path $instanceDir "token-unified.json"
 
     $isNew = $false
     if (-not (Test-Path -LiteralPath $instanceDir)) {
@@ -158,31 +150,40 @@ function Initialize-AgyInstance {
         Write-Host "[agy$Index] Created isolated .gemini profile at: $instanceDir" -ForegroundColor Green
     }
 
-    # Automatically migrate legacy token if present
+    # Automatically migrate legacy/mirrored tokens if present
     if ((-not (Test-Path -LiteralPath $instanceToken)) -and (Test-Path -LiteralPath $legacyToken)) {
         Copy-Item -LiteralPath $legacyToken -Destination $instanceToken -Force -ErrorAction SilentlyContinue
     }
+    if ((-not (Test-Path -LiteralPath $instanceUnifiedToken)) -and (Test-Path -LiteralPath $legacyUnifiedToken)) {
+        Copy-Item -LiteralPath $legacyUnifiedToken -Destination $instanceUnifiedToken -Force -ErrorAction SilentlyContinue
+    }
 
     return [PSCustomObject]@{
-        InstanceDir   = $instanceDir
-        InstanceToken = $instanceToken
-        LegacyToken   = $legacyToken
-        IsNew         = $isNew
+        InstanceDir          = $instanceDir
+        InstanceToken        = $instanceToken
+        LegacyToken          = $legacyToken
+        InstanceUnifiedToken = $instanceUnifiedToken
+        LegacyUnifiedToken   = $legacyUnifiedToken
+        IsNew                = $isNew
     }
 }
 
-function Invoke-AgyInstance {
+function Invoke-AgyIsolatedSlot {
     param(
         [Parameter(Mandatory = $true)]
-        [int]$Index,
+        [string]$SlotName,
         [string[]]$ArgsList
     )
 
-    $slotName = "agy$Index"
-    $init = Initialize-AgyInstance -Index $Index
-    $instanceDir = $init.InstanceDir
-    $tokenFile = $init.InstanceToken
-    $legacyTokenFile = $init.LegacyToken
+    $isMain = ($SlotName -ieq 'main' -or $SlotName -ieq 'agy')
+    $displaySlot = if ($isMain) { "agy" } else { $SlotName }
+
+    if (-not $isMain -and $SlotName -match '^agy(\d+)$') {
+        [void](Initialize-AgyInstance -Index ([int]$Matches[1]))
+    }
+
+    $paths = Get-AgySlotPaths -SlotName $SlotName
+    $agyExe = Resolve-AgyExecutable
 
     # Parse explicit login or logout requests
     $isLoginRequest = $false
@@ -203,260 +204,171 @@ function Invoke-AgyInstance {
         }
     }
 
-    $mutexName = "Global\AgyCredentialMutex"
-
     # =========================================================================
     # CASE 1: Logout / Reset
     # =========================================================================
     if ($isLogoutRequest) {
-        $slotEmail = $null
-        if (Test-Path -LiteralPath $tokenFile) {
-            $rawLogoutToken = Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue
-            $slotEmail = Get-AgyTokenEmail $rawLogoutToken
-            Remove-Item -LiteralPath $tokenFile -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath $legacyTokenFile) {
-            Remove-Item -LiteralPath $legacyTokenFile -Force -ErrorAction SilentlyContinue
-        }
-        # Only clear the active Credential Manager entry if it belongs to this slot
-        # so logging out agy<N> never wipes plain 'agy' or another slot's session.
-        if ($slotEmail) {
-            $mutex = $null
-            $hasLock = $false
-            try {
-                $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-                try { $hasLock = $mutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
-                $activeCred = [AgyCredVault]::Read("gemini:antigravity")
-                if (-not [string]::IsNullOrWhiteSpace($activeCred)) {
-                    $activeEmail = Get-AgyTokenEmail $activeCred
-                    if ($activeEmail -and ($activeEmail -ieq $slotEmail)) {
-                        [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
-                        Start-Sleep -Milliseconds 100
-                    }
+        $existing = Get-AgySlotCredentials -SlotName $SlotName
+        $slotEmail = $existing.Email
+        Clear-AgySlotCredentials -SlotName $SlotName
+
+        # Clear active Credential Manager entries ONLY if they belong to this slot
+        Invoke-WithAgyCredMutex -Action {
+            $state = Read-AgyCredState
+            $live = Read-AgyLiveCredSnapshot
+            $ownsLive = ($state.OwnerSlot -ieq $paths.SlotName) -or ($slotEmail -and $live.Email -and ($live.Email -ieq $slotEmail))
+            if ($ownsLive) {
+                Apply-AgyCredSnapshot -UnifiedToken $null -LegacyToken $null -UnifiedMarkerPath $paths.UnifiedMarker
+                if ($state.OwnerSlot -ieq $paths.SlotName) {
+                    $state.OwnerSlot = ""
+                    $state.OwnerEmail = ""
+                    $state.Generation = [long]$state.Generation + 1
+                    Write-AgyCredState -State $state
                 }
-            } finally {
-                if ($hasLock -and $null -ne $mutex) { $mutex.ReleaseMutex() }
-                if ($null -ne $mutex) { $mutex.Dispose() }
             }
-        }
-        Write-Host "[$slotName] Logged out successfully. Slot $Index credentials cleared." -ForegroundColor Green
-        Write-Host "[$slotName] Run '$slotName' or '$slotName login' to connect a new Google Account." -ForegroundColor Cyan
+        } | Out-Null
+
+        Write-Host "[$displaySlot] Logged out successfully. Isolated credentials cleared." -ForegroundColor Green
+        Write-Host "[$displaySlot] Run '$displaySlot login' to connect a Google Account." -ForegroundColor Cyan
+        $global:LASTEXITCODE = 0
         return
     }
 
-    # Inspect token file
-    $token = $null
-    if (Test-Path -LiteralPath $tokenFile) {
-        $raw = Get-Content -LiteralPath $tokenFile -Raw -ErrorAction SilentlyContinue
-        if (-not [string]::IsNullOrWhiteSpace($raw)) {
-            $token = $raw.Trim()
+    # For 'main' on very first run after upgrade, adopt existing global credential if main has none yet
+    $creds = Get-AgySlotCredentials -SlotName $SlotName
+    if ($isMain -and -not $creds.HasAny -and -not $isLoginRequest) {
+        $liveBootstrap = Read-AgyLiveCredSnapshot
+        if ($liveBootstrap.HasAny) {
+            Save-AgySlotCredentials -SlotName "main" -UnifiedToken $liveBootstrap.Unified -LegacyToken $liveBootstrap.Legacy
+            $creds = Get-AgySlotCredentials -SlotName "main"
         }
     }
 
     # =========================================================================
-    # CASE 2: Login or Unconfigured Slot
+    # CASE 2: Explicit Login or Unconfigured Slot
     # =========================================================================
-    if ($isLoginRequest -or [string]::IsNullOrWhiteSpace($token)) {
+    if ($isLoginRequest -or -not $creds.HasAny) {
         if ($isLoginRequest) {
-            Write-Host "[$slotName] Re-authentication requested for slot $Index." -ForegroundColor Yellow
+            Write-Host "[$displaySlot] Re-authentication requested." -ForegroundColor Yellow
         } else {
-            Write-Host "[$slotName] Slot $Index is not configured with a Google Account yet." -ForegroundColor Yellow
+            Write-Host "[$displaySlot] Slot is not configured with a Google Account yet." -ForegroundColor Yellow
         }
-        Write-Host "[$slotName] Opening Antigravity CLI for Google Authentication..." -ForegroundColor Cyan
-        Write-Host "[$slotName] >>> IMPORTANT: In your browser, choose 'Use another account' to connect the distinct Gmail for $slotName! <<<" -ForegroundColor Magenta
+        Write-Host "[$displaySlot] Opening Antigravity CLI for isolated Google Authentication..." -ForegroundColor Cyan
+        Write-Host "[$displaySlot] >>> IMPORTANT: In your browser, choose 'Use another account' to connect the distinct Gmail for $displaySlot! <<<" -ForegroundColor Magenta
 
-        # Save the previous Credential Manager session (e.g. plain 'agy') so it is restored on exit
-        $origCred = $null
-        $mutex = $null
-        $hasLock = $false
+        $scope = Enter-AgyCredentialScope -SlotName $SlotName -ClearForLogin
+        $savedEnv = Save-AndClearAgySessionEnv
+        $exitInfo = $null
         try {
-            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-            try { $hasLock = $mutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
-            $origCred = [AgyCredVault]::Read("gemini:antigravity")
-            [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
-            Start-Sleep -Milliseconds 150
-        } finally {
-            if ($hasLock -and $null -ne $mutex) { $mutex.ReleaseMutex() }
-            if ($null -ne $mutex) { $mutex.Dispose() }
-        }
-
-        # Run agy.exe with isolated USERPROFILE and always restore previous credential on exit
-        $origUserProfile = $env:USERPROFILE
-        $origHome = $env:HOME
-        $capturedToken = $null
-        try {
-            $env:USERPROFILE = $instanceDir
-            $env:HOME = $instanceDir
-            if ($filteredArgs.Count -gt 0) {
-                & agy.exe @filteredArgs
-            } else {
-                & agy.exe
-            }
-        } finally {
-            $env:USERPROFILE = $origUserProfile
-            $env:HOME = $origHome
-
-            # Capture newly created credential and restore the previous global credential
-            $restoreMutex = $null
-            $restoreLock = $false
-            try {
-                $restoreMutex = New-Object System.Threading.Mutex($false, $mutexName)
-                try { $restoreLock = $restoreMutex.WaitOne(5000, $false) } catch [System.Threading.AbandonedMutexException] { $restoreLock = $true }
-                $capturedToken = [AgyCredVault]::Read("gemini:antigravity")
-                if (-not [string]::IsNullOrWhiteSpace($origCred)) {
-                    [AgyCredVault]::Write("gemini:antigravity", "antigravity", $origCred) | Out-Null
+            $env:USERPROFILE = $paths.ProfileDir
+            $env:HOME        = $paths.ProfileDir
+            if ($isLoginRequest) {
+                if ($filteredArgs.Count -gt 0) {
+                    & $agyExe login @filteredArgs
                 } else {
-                    [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
+                    & $agyExe login
                 }
-            } finally {
-                if ($restoreLock -and $null -ne $restoreMutex) { $restoreMutex.ReleaseMutex() }
-                if ($null -ne $restoreMutex) { $restoreMutex.Dispose() }
+            } else {
+                if ($filteredArgs.Count -gt 0) {
+                    & $agyExe @filteredArgs
+                } else {
+                    & $agyExe
+                }
             }
+            $global:LASTEXITCODE = $LASTEXITCODE
+        } finally {
+            Restore-AgySessionEnv -SavedEnv $savedEnv
+            $exitInfo = Exit-AgyCredentialScope -Scope $scope
         }
 
-        # Persist captured credential for this slot
-        if (-not [string]::IsNullOrWhiteSpace($capturedToken)) {
-            $parentTokenDir = Split-Path $legacyTokenFile
-            if (-not (Test-Path -LiteralPath $parentTokenDir)) {
-                New-Item -ItemType Directory -Path $parentTokenDir -Force | Out-Null
-            }
-            [System.IO.File]::WriteAllText($tokenFile, $capturedToken.Trim(), [System.Text.Encoding]::UTF8)
-            [System.IO.File]::WriteAllText($legacyTokenFile, $capturedToken.Trim(), [System.Text.Encoding]::UTF8)
-            $newEmail = Get-AgyTokenEmail $capturedToken
+        $updatedCreds = Get-AgySlotCredentials -SlotName $SlotName
+        if ($updatedCreds.HasAny) {
+            $newEmail = $updatedCreds.Email
+            $authTag  = $updatedCreds.AuthType
 
-            # Check for duplicate accounts across other slots
+            # Check for duplicate accounts across other slots (including main)
             $otherDupes = @()
-            $parentInstances = Split-Path $instanceDir
+            $realProfile = Get-AgyRealUserProfile
+            $checkSlots = @("main")
+            $parentInstances = Join-Path $realProfile ".gemini\instances"
             if (Test-Path -LiteralPath $parentInstances) {
                 Get-ChildItem -LiteralPath $parentInstances -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                    if ($_.Name -ne $slotName) {
-                        $otherTokenPath = Join-Path $_.FullName "token.json"
-                        if (Test-Path -LiteralPath $otherTokenPath) {
-                            $ot = Get-Content -LiteralPath $otherTokenPath -Raw -ErrorAction SilentlyContinue
-                            $oe = Get-AgyTokenEmail $ot
-                            if ($oe -and ($oe -ieq $newEmail)) { $otherDupes += $_.Name }
-                        }
-                    }
+                    if ($_.Name -match '^agy\d+$') { $checkSlots += $_.Name }
+                }
+            }
+            foreach ($other in $checkSlots) {
+                if ($other -ieq $paths.SlotName) { continue }
+                $oc = Get-AgySlotCredentials -SlotName $other
+                if ($oc.Email -and $newEmail -and ($oc.Email -ieq $newEmail)) {
+                    $otherDupes += (if ($other -ieq 'main') { 'agy' } else { $other })
                 }
             }
 
             if ($newEmail) {
                 if ($otherDupes.Count -gt 0) {
                     Write-Host "`n[!] WARNING: Account $newEmail is ALREADY linked to: $($otherDupes -join ', ')!" -ForegroundColor Yellow
-                    Write-Host "    To make $slotName completely separate, run '$slotName login' and select a different Google Account.`n" -ForegroundColor Yellow
+                    Write-Host "    To keep $displaySlot completely separate, run '$displaySlot login' and pick a different Google Account.`n" -ForegroundColor Yellow
                 } else {
-                    Write-Host "[$slotName] Linked successfully to unique account: $newEmail" -ForegroundColor Green
+                    Write-Host "[$displaySlot] Linked successfully to unique account: $newEmail ($authTag)" -ForegroundColor Green
                 }
             } else {
-                Write-Host "[$slotName] Session token captured and stored successfully." -ForegroundColor Green
+                Write-Host "[$displaySlot] Session token captured and stored successfully ($authTag)." -ForegroundColor Green
             }
         } else {
-            Write-Warning "[$slotName] No session token was detected in Credential Manager after exit."
+            Write-Warning "[$displaySlot] No session token was detected in Credential Manager after exit."
         }
-        $global:LASTEXITCODE = 0
         return
     }
 
     # =========================================================================
-    # CASE 3: Normal Execution with Saved Token
+    # CASE 3: Normal Execution with Isolated Credentials (Unified + Legacy)
     # =========================================================================
-    $origCred = $null
-    $mutex = $null
-    $hasLock = $false
-
-    try {
-        $mutex = New-Object System.Threading.Mutex($false, $mutexName)
-        try {
-            $hasLock = $mutex.WaitOne(5000, $false)
-        } catch [System.Threading.AbandonedMutexException] {
-            $hasLock = $true
-        }
-
-        if (-not $hasLock) {
-            Write-Error "[$slotName] Timeout: Unable to acquire credential lock ($mutexName) within 5000 ms."
-            return 1
-        }
-
-        # Save previous Credential Manager session (e.g. plain 'agy') before switching
-        $origCred = [AgyCredVault]::Read("gemini:antigravity")
-
-        # Restore UTF-8 token into Credential Manager
-        $writeSuccess = [AgyCredVault]::Write("gemini:antigravity", "antigravity", $token)
-        if (-not $writeSuccess) {
-            Write-Error "[$slotName] Failed to write credential to Windows Credential Manager."
-            return 1
-        }
-        Start-Sleep -Milliseconds 100
-    } finally {
-        if ($hasLock -and $null -ne $mutex) {
-            $mutex.ReleaseMutex()
-        }
-        if ($null -ne $mutex) {
-            $mutex.Dispose()
-        }
+    if ($creds.Email -and -not $isMain) {
+        Write-Host "[$displaySlot] Account: $($creds.Email) ($($creds.AuthType))" -ForegroundColor Cyan
     }
 
-    $email = Get-AgyTokenEmail $token
-    if ($email) {
-        Write-Host "[$slotName] Account: $email" -ForegroundColor Cyan
-    }
-
-    # Execute agy.exe with isolated USERPROFILE and always restore previous credential on exit
-    $origUserProfile = $env:USERPROFILE
-    $origHome = $env:HOME
-
+    $scope = Enter-AgyCredentialScope -SlotName $SlotName
+    $savedEnv = Save-AndClearAgySessionEnv
     try {
-        $env:USERPROFILE = $instanceDir
-        $env:HOME = $instanceDir
+        $env:USERPROFILE = $paths.ProfileDir
+        $env:HOME        = $paths.ProfileDir
 
         if ($MyInvocation.ExpectingInput) {
-            $input | & agy.exe @filteredArgs
+            $input | & $agyExe @filteredArgs
         } else {
             if ($filteredArgs.Count -gt 0) {
-                & agy.exe @filteredArgs
+                & $agyExe @filteredArgs
             } else {
-                & agy.exe
+                & $agyExe
             }
         }
         $global:LASTEXITCODE = $LASTEXITCODE
     } finally {
-        $env:USERPROFILE = $origUserProfile
-        $env:HOME = $origHome
-
-        # Synchronize refreshed slot token (if any) and restore the previous global credential
-        $restoreMutex = $null
-        $restoreLock = $false
-        try {
-            $restoreMutex = New-Object System.Threading.Mutex($false, $mutexName)
-            try {
-                $restoreLock = $restoreMutex.WaitOne(5000, $false)
-            } catch [System.Threading.AbandonedMutexException] {
-                $restoreLock = $true
-            }
-
-            $currentCred = [AgyCredVault]::Read("gemini:antigravity")
-            if (-not [string]::IsNullOrWhiteSpace($currentCred)) {
-                $currentEmail = Get-AgyTokenEmail $currentCred
-                if ($currentEmail -and $email -and ($currentEmail -ieq $email) -and ($currentCred.Trim() -ne $token.Trim())) {
-                    [System.IO.File]::WriteAllText($tokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
-                    [System.IO.File]::WriteAllText($legacyTokenFile, $currentCred.Trim(), [System.Text.Encoding]::UTF8)
-                }
-            }
-
-            if (-not [string]::IsNullOrWhiteSpace($origCred)) {
-                [AgyCredVault]::Write("gemini:antigravity", "antigravity", $origCred) | Out-Null
-            } else {
-                [AgyCredVault]::Delete("gemini:antigravity") | Out-Null
-            }
-        } finally {
-            if ($restoreLock -and $null -ne $restoreMutex) {
-                $restoreMutex.ReleaseMutex()
-            }
-            if ($null -ne $restoreMutex) {
-                $restoreMutex.Dispose()
-            }
-        }
+        Restore-AgySessionEnv -SavedEnv $savedEnv
+        [void](Exit-AgyCredentialScope -Scope $scope)
     }
+}
+
+function Invoke-AgyInstance {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$Index,
+        [string[]]$ArgsList
+    )
+    Invoke-AgyIsolatedSlot -SlotName "agy$Index" -ArgsList $ArgsList
+}
+
+function global:agy {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromRemainingArguments = $true)]
+        $RemainingArgs
+    )
+    $argArr = @()
+    if ($null -ne $RemainingArgs) {
+        $argArr = @($RemainingArgs | ForEach-Object { [string]$_ })
+    }
+    Invoke-AgyIsolatedSlot -SlotName "main" -ArgsList $argArr
 }
 
 # ==============================================================================
@@ -464,7 +376,7 @@ function Invoke-AgyInstance {
 # ==============================================================================
 
 function Get-AgyInstanceList {
-    $realUserProfile = [Environment]::GetFolderPath('UserProfile')
+    $realUserProfile = Get-AgyRealUserProfile
     $instancesRoot = Join-Path $realUserProfile ".gemini\instances"
     $tokensDir = Join-Path $realUserProfile ".gemini\tokens"
 
@@ -477,55 +389,59 @@ function Get-AgyInstanceList {
     }
     if (Test-Path -LiteralPath $tokensDir) {
         Get-ChildItem -LiteralPath $tokensDir -Filter "*.token" -ErrorAction SilentlyContinue | ForEach-Object {
-            $base = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
+            $base = $_.Name -replace '\.unified\.token$', '' -replace '\.token$', ''
             if ($base -match '^agy(\d+)$') { $slots.Add($base) | Out-Null }
         }
     }
 
-    $sortedSlots = $slots | Sort-Object { if ($_ -match '^agy(\d+)$') { [int]$Matches[1] } else { 999999 } }
+    $sortedSlots = @("main") + @($slots | Sort-Object { if ($_ -match '^agy(\d+)$') { [int]$Matches[1] } else { 999999 } })
 
     $items = @()
     $emailCounts = @{}
 
     foreach ($slot in $sortedSlots) {
-        $instanceDir = Join-Path $instancesRoot $slot
-        $instanceToken = Join-Path $instanceDir "token.json"
-        $legacyToken = Join-Path $tokensDir "$slot.token"
-        $tokenRaw = $null
-
-        if (Test-Path -LiteralPath $instanceToken) {
-            $tokenRaw = Get-Content -LiteralPath $instanceToken -Raw -ErrorAction SilentlyContinue
-        } elseif (Test-Path -LiteralPath $legacyToken) {
-            $tokenRaw = Get-Content -LiteralPath $legacyToken -Raw -ErrorAction SilentlyContinue
+        $creds = Get-AgySlotCredentials -SlotName $slot
+        # For 'main' before first explicit save, preview live Credential Manager email without modifying state
+        $email = $creds.Email
+        $authType = $creds.AuthType
+        if ($slot -ieq 'main' -and -not $creds.HasAny) {
+            $livePreview = Read-AgyLiveCredSnapshot
+            if ($livePreview.HasAny) {
+                $email = $livePreview.Email
+                $authType = if ($livePreview.Unified) { "Unified*" } else { "Legacy*" }
+            }
         }
 
-        $email = if ($tokenRaw) { Get-AgyTokenEmail $tokenRaw } else { $null }
         if ($email) {
-            if (-not $emailCounts.ContainsKey($email)) { $emailCounts[$email] = 0 }
-            $emailCounts[$email]++
+            $ek = $email.ToLowerInvariant()
+            if (-not $emailCounts.ContainsKey($ek)) { $emailCounts[$ek] = 0 }
+            $emailCounts[$ek]++
         }
 
         $sessionsCount = 0
-        $convDir = Join-Path $instanceDir ".gemini\antigravity-cli\conversations"
+        $convDir = Join-Path $creds.Paths.CliDir "conversations"
         if (Test-Path -LiteralPath $convDir) {
             $sessionsCount = (Get-ChildItem -LiteralPath $convDir -Filter "*.db" -ErrorAction SilentlyContinue).Count
         }
 
         $created = "-"
-        if (Test-Path -LiteralPath $instanceDir) {
-            $created = (Get-Item -LiteralPath $instanceDir).CreationTime.ToString("yyyy-MM-dd HH:mm")
+        if ($slot -ine 'main' -and (Test-Path -LiteralPath $creds.Paths.ProfileDir)) {
+            $created = (Get-Item -LiteralPath $creds.Paths.ProfileDir).CreationTime.ToString("yyyy-MM-dd HH:mm")
+        } elseif ($slot -ieq 'main') {
+            $created = "(default)"
         }
 
         $status = "Needs Login"
         if ($email) {
             $status = "Active"
-        } elseif ($tokenRaw) {
-            $status = "Invalid"
+        } elseif ($creds.HasAny) {
+            $status = "Legacy/NoEmail"
         }
 
         $items += [PSCustomObject]@{
-            Slot     = $slot
+            Slot     = if ($slot -ieq 'main') { 'agy' } else { $slot }
             Email    = if ($email) { $email } else { "-" }
+            Auth     = $authType
             Sessions = $sessionsCount
             Status   = $status
             Created  = $created
@@ -537,13 +453,17 @@ function Get-AgyInstanceList {
     $results = @()
     foreach ($it in $items) {
         $dupeFlag = "-"
-        if ($it.RawEmail -and $emailCounts[$it.RawEmail] -gt 1) {
-            $dupeFlag = "[!] Shared ($($emailCounts[$it.RawEmail]) slots)"
-            $hasDuplicates = $true
+        if ($it.RawEmail) {
+            $ek = $it.RawEmail.ToLowerInvariant()
+            if ($emailCounts[$ek] -gt 1) {
+                $dupeFlag = "[!] Shared ($($emailCounts[$ek]) slots)"
+                $hasDuplicates = $true
+            }
         }
         $results += [PSCustomObject]@{
             Slot      = $it.Slot
             Email     = $it.Email
+            Auth      = $it.Auth
             Sessions  = $it.Sessions
             Status    = $it.Status
             Duplicate = $dupeFlag
@@ -612,10 +532,10 @@ function Get-AgyUsageReport {
         [switch]$Force
     )
 
-    $realUserProfile = [Environment]::GetEnvironmentVariable("USERPROFILE")
-    if (-not $realUserProfile) { $realUserProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) }
+    $realUserProfile = Get-AgyRealUserProfile
     $instancesRoot = Join-Path $realUserProfile ".gemini\instances"
     $tokensDir = Join-Path $realUserProfile ".gemini\tokens"
+    $agyExe = Resolve-AgyExecutable
 
     $slots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if (Test-Path -LiteralPath $instancesRoot) {
@@ -625,17 +545,17 @@ function Get-AgyUsageReport {
     }
     if (Test-Path -LiteralPath $tokensDir) {
         Get-ChildItem -LiteralPath $tokensDir -Filter "*.token" -ErrorAction SilentlyContinue | ForEach-Object {
-            $base = [System.IO.Path]::GetFileNameWithoutExtension($_.Name)
+            $base = $_.Name -replace '\.unified\.token$', '' -replace '\.token$', ''
             if ($base -match '^agy(\d+)$') { $slots.Add($base) | Out-Null }
         }
     }
 
-    $sortedSlots = $slots | Sort-Object { if ($_ -match '^agy(\d+)$') { [int]$Matches[1] } else { 999999 } }
+    $sortedSlots = @("main") + @($slots | Sort-Object { if ($_ -match '^agy(\d+)$') { [int]$Matches[1] } else { 999999 } })
 
     if (-not [string]::IsNullOrWhiteSpace($TargetSlot)) {
-        $filterSlot = if ($TargetSlot -match '^\d+$') { "agy$TargetSlot" } else { $TargetSlot.ToLowerInvariant() }
-        $sortedSlots = $sortedSlots | Where-Object { $_.ToLowerInvariant() -eq $filterSlot }
-        if (-not $sortedSlots) {
+        $filterSlot = if ($TargetSlot -match '^(main|default|agy)$') { "main" } elseif ($TargetSlot -match '^\d+$') { "agy$TargetSlot" } else { $TargetSlot.ToLowerInvariant() }
+        $sortedSlots = @($sortedSlots | Where-Object { $_.ToLowerInvariant() -eq $filterSlot })
+        if (-not $sortedSlots -or $sortedSlots.Count -eq 0) {
             Write-Host "[!] Slot not found: $TargetSlot" -ForegroundColor Yellow
             return
         }
@@ -660,201 +580,211 @@ function Get-AgyUsageReport {
 
     $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $cacheTTL = 300 # 5 minutes TTL
-
-    $origCred = [AgyCredVault]::Read('gemini:antigravity')
     $sessionCache = @{}
 
     Write-Host "`nFetching Antigravity accounts quota usage..." -ForegroundColor Cyan
 
-    try {
-        $tableRows = @()
-        foreach ($slot in $sortedSlots) {
-            $instanceDir = Join-Path $instancesRoot $slot
-            $instanceToken = Join-Path $instanceDir "token.json"
-            $legacyToken = Join-Path $tokensDir "$slot.token"
-            $tokenRaw = $null
-
-            if (Test-Path -LiteralPath $instanceToken) {
-                $tokenRaw = Get-Content -LiteralPath $instanceToken -Raw -ErrorAction SilentlyContinue
-            } elseif (Test-Path -LiteralPath $legacyToken) {
-                $tokenRaw = Get-Content -LiteralPath $legacyToken -Raw -ErrorAction SilentlyContinue
+    $tableRows = @()
+    foreach ($slot in $sortedSlots) {
+        $displaySlot = if ($slot -ieq 'main') { 'agy' } else { $slot }
+        $creds = Get-AgySlotCredentials -SlotName $slot
+        if ($slot -ieq 'main' -and -not $creds.HasAny) {
+            $liveBootstrap = Read-AgyLiveCredSnapshot
+            if ($liveBootstrap.HasAny) {
+                Save-AgySlotCredentials -SlotName "main" -UnifiedToken $liveBootstrap.Unified -LegacyToken $liveBootstrap.Legacy
+                $creds = Get-AgySlotCredentials -SlotName "main"
             }
+        }
 
-            $email = if ($tokenRaw) { Get-AgyTokenEmail $tokenRaw } else { $null }
-
-            if (-not $tokenRaw -or -not $email) {
-                $tableRows += [PSCustomObject]@{
-                    Slot            = $slot
-                    Email           = if ($email) { $email } else { "-" }
-                    '5h (Gemini)'   = "[!] Needs Login"
-                    'Reset 5h'       = "-"
-                    'Weekly (Gemini)' = "[!] Needs Login"
-                    'Reset Wk'       = "-"
-                    'Claude/GPT'    = "-"
-                }
-                continue
+        $email = $creds.Email
+        if (-not $creds.HasAny -or -not $email) {
+            $tableRows += [PSCustomObject]@{
+                Slot              = $displaySlot
+                Email             = if ($email) { $email } else { "-" }
+                '5h (Gemini)'     = "[!] Needs Login"
+                'Reset 5h'        = "-"
+                'Weekly (Gemini)' = "[!] Needs Login"
+                'Reset Wk'        = "-"
+                'Claude/GPT'      = "-"
             }
+            continue
+        }
 
-            $cacheKey = $email.ToLowerInvariant()
-            $parsedUsage = $null
+        $cacheKey = $email.ToLowerInvariant()
+        $parsedUsage = $null
 
-            # 1. Check in-memory session cache (for slots sharing the same account in the same run)
-            if ($sessionCache.ContainsKey($cacheKey)) {
-                $parsedUsage = $sessionCache[$cacheKey]
-                Write-Host "  -> $email ($slot): Reusing quota from this session" -ForegroundColor DarkGray
+        if ($sessionCache.ContainsKey($cacheKey)) {
+            $parsedUsage = $sessionCache[$cacheKey]
+            Write-Host "  -> $email ($displaySlot): Reusing quota from this session" -ForegroundColor DarkGray
+        } elseif (-not $Force -and $diskCache.ContainsKey($cacheKey)) {
+            $entry = $diskCache[$cacheKey]
+            if ($entry.Timestamp -and (($nowEpoch - $entry.Timestamp) -lt $cacheTTL)) {
+                $parsedUsage = $entry
+                $sessionCache[$cacheKey] = $entry
+                $ageMin = [int][Math]::Max(0, [Math]::Round(($nowEpoch - $entry.Timestamp) / 60))
+                Write-Host "  -> $email ($displaySlot): Cached (${ageMin}m ago)" -ForegroundColor DarkGray
             }
-            # 2. Check persistent disk cache (unless -Force specified)
-            elseif (-not $Force -and $diskCache.ContainsKey($cacheKey)) {
-                $entry = $diskCache[$cacheKey]
-                if ($entry.Timestamp -and (($nowEpoch - $entry.Timestamp) -lt $cacheTTL)) {
-                    $parsedUsage = $entry
-                    $sessionCache[$cacheKey] = $entry
-                    $ageMin = [int][Math]::Max(0, [Math]::Round(($nowEpoch - $entry.Timestamp) / 60))
-                    Write-Host "  -> $email ($slot): Cached (${ageMin}m ago)" -ForegroundColor DarkGray
-                }
-            }
+        }
 
-            if (-not $parsedUsage) {
-                Write-Host "  -> Querying $email ($slot)... " -NoNewline -ForegroundColor Gray
+        if (-not $parsedUsage) {
+            Write-Host "  -> Querying $email ($displaySlot)... " -NoNewline -ForegroundColor Gray
 
-                [AgyCredVault]::Write('gemini:antigravity', 'antigravity', $tokenRaw) | Out-Null
-
-                $stdout = ""
-                $stderr = ""
-                try {
-                    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-                    $pinfo.FileName = "agy.exe"
-                    $pinfo.Arguments = "-p `"/usage`" --print-timeout 18s"
-                    $pinfo.RedirectStandardOutput = $true
-                    $pinfo.RedirectStandardError = $true
-                    $pinfo.UseShellExecute = $false
-                    $pinfo.CreateNoWindow = $true
-                    $pinfo.WorkingDirectory = $env:TEMP
-                    $proc = [System.Diagnostics.Process]::Start($pinfo)
-                    $stdout = $proc.StandardOutput.ReadToEnd()
-                    $stderr = $proc.StandardError.ReadToEnd()
-                    $proc.WaitForExit(20000) | Out-Null
-                } catch {
-                    $stderr += "`n" + $_.Exception.Message
-                }
-
-                # Check if token was refreshed by agy and synchronize back to token files
-                $refreshedCred = [AgyCredVault]::Read('gemini:antigravity')
-                if ($refreshedCred -and ($refreshedCred.Trim() -ne $tokenRaw.Trim())) {
-                    $refEmail = Get-AgyTokenEmail $refreshedCred
-                    if ($refEmail -and ($refEmail -ieq $email)) {
-                        try {
-                            [System.IO.File]::WriteAllText($instanceToken, $refreshedCred.Trim(), [System.Text.Encoding]::UTF8)
-                            [System.IO.File]::WriteAllText($legacyToken, $refreshedCred.Trim(), [System.Text.Encoding]::UTF8)
-                        } catch {}
+            $scope = Enter-AgyCredentialScope -SlotName $slot -StartupHoldMs 1000
+            $stdout = ""
+            $stderr = ""
+            try {
+                $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+                $pinfo.FileName = $agyExe
+                $pinfo.Arguments = "usage --json"
+                $pinfo.RedirectStandardOutput = $true
+                $pinfo.RedirectStandardError = $true
+                $pinfo.UseShellExecute = $false
+                $pinfo.CreateNoWindow = $true
+                $pinfo.WorkingDirectory = $env:TEMP
+                $pinfo.EnvironmentVariables["USERPROFILE"] = $creds.Paths.ProfileDir
+                $pinfo.EnvironmentVariables["HOME"]        = $creds.Paths.ProfileDir
+                foreach ($v in $script:AgySanitizeEnvVars) {
+                    if ($pinfo.EnvironmentVariables.ContainsKey($v)) {
+                        $pinfo.EnvironmentVariables.Remove($v)
                     }
                 }
-
-                $combined = ($stdout + "`n" + $stderr)
-                $lines = $combined -split "`r?`n"
-
-                $pInfo = [PSCustomObject]@{
-                    Timestamp     = $nowEpoch
-                    Gemini5hPct   = $null
-                    Gemini5hReset = "-"
-                    GeminiWkPct   = $null
-                    GeminiWkReset = "-"
-                    Claude5hPct   = $null
-                    ClaudeWkPct   = $null
-                    ErrorMsg      = $null
+                $proc = [System.Diagnostics.Process]::Start($pinfo)
+                $stdout = $proc.StandardOutput.ReadToEnd()
+                $stderr = $proc.StandardError.ReadToEnd()
+                if (-not $proc.WaitForExit(20000)) {
+                    try { $proc.Kill() } catch {}
+                    $stderr += "`ntimed out"
                 }
+            } catch {
+                $stderr += "`n" + $_.Exception.Message
+            } finally {
+                [void](Exit-AgyCredentialScope -Scope $scope)
+            }
 
-                if ($combined -match "Eligibility check failed|not eligible") {
-                    $pInfo.ErrorMsg = "[!] Not Eligible"
-                    Write-Host "Not Eligible" -ForegroundColor Yellow
-                } elseif ($combined -match "Authentication required|sign in|auth") {
-                    $pInfo.ErrorMsg = "[!] Needs Login"
-                    Write-Host "Needs Login" -ForegroundColor Yellow
-                } elseif ($combined -match "timeout|timed out") {
-                    $pInfo.ErrorMsg = "[!] Timeout"
-                    Write-Host "Timeout" -ForegroundColor Yellow
-                } else {
-                    foreach ($l in $lines) {
-                        $parts = $l -split "`t"
-                        if ($parts.Count -ge 3) {
-                            $fam = $parts[0].Trim()
-                            $lim = $parts[1].Trim()
-                            $pct = [int]($parts[2] -replace '[^\d]', '')
-                            $rst = if ($parts.Count -ge 4) { $parts[3].Trim() } else { "" }
+            $combined = ($stdout + "`n" + $stderr)
+            $pInfo = [PSCustomObject]@{
+                Timestamp     = $nowEpoch
+                Gemini5hPct   = $null
+                Gemini5hReset = "-"
+                GeminiWkPct   = $null
+                GeminiWkReset = "-"
+                Claude5hPct   = $null
+                ClaudeWkPct   = $null
+                ErrorMsg      = $null
+            }
 
-                            if ($fam -like "*Gemini*") {
-                                if ($lim -like "*Five Hour*") {
-                                    $pInfo.Gemini5hPct = $pct
-                                    $pInfo.Gemini5hReset = Format-AgyResetTime $rst
-                                } elseif ($lim -like "*Weekly*") {
-                                    $pInfo.GeminiWkPct = $pct
-                                    $pInfo.GeminiWkReset = Format-AgyResetTime $rst
-                                }
-                            } elseif ($fam -like "*Claude*") {
-                                if ($lim -like "*Five Hour*") {
-                                    $pInfo.Claude5hPct = $pct
-                                } elseif ($lim -like "*Weekly*") {
-                                    $pInfo.ClaudeWkPct = $pct
-                                }
+            $jsonParsed = $null
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($stdout)) {
+                    $jsonParsed = $stdout.Trim() | ConvertFrom-Json -ErrorAction SilentlyContinue
+                }
+            } catch {}
+
+            if ($jsonParsed -and $jsonParsed.command -and $jsonParsed.command.data -and $jsonParsed.command.data.groups) {
+                foreach ($grp in $jsonParsed.command.data.groups) {
+                    foreach ($b in $grp.buckets) {
+                        $pct = [int][Math]::Round(([double]$b.remaining_fraction) * 100)
+                        $rst = if ($b.reset_time) { Format-AgyResetTime ([string]$b.reset_time) } else { "-" }
+                        if ($grp.name -like "*Gemini*") {
+                            if ($b.window -eq "5h") {
+                                $pInfo.Gemini5hPct = $pct
+                                $pInfo.Gemini5hReset = $rst
+                            } elseif ($b.window -eq "weekly") {
+                                $pInfo.GeminiWkPct = $pct
+                                $pInfo.GeminiWkReset = $rst
                             }
+                        } elseif ($grp.name -like "*Claude*") {
+                            if ($b.window -eq "5h") { $pInfo.Claude5hPct = $pct }
+                            elseif ($b.window -eq "weekly") { $pInfo.ClaudeWkPct = $pct }
                         }
                     }
+                }
+            } elseif ($combined -match "Eligibility check failed|not eligible") {
+                $pInfo.ErrorMsg = "[!] Not Eligible"
+                Write-Host "Not Eligible" -ForegroundColor Yellow
+            } elseif ($combined -match "Authentication required|not logged into|sign in|auth") {
+                $pInfo.ErrorMsg = "[!] Needs Login"
+                Write-Host "Needs Login" -ForegroundColor Yellow
+            } elseif ($combined -match "timeout|timed out") {
+                $pInfo.ErrorMsg = "[!] Timeout"
+                Write-Host "Timeout" -ForegroundColor Yellow
+            } else {
+                $textBody = if ($jsonParsed -and $jsonParsed.response) { [string]$jsonParsed.response } else { $combined }
+                foreach ($l in ($textBody -split "`r?`n")) {
+                    $parts = $l -split "`t"
+                    if ($parts.Count -ge 3) {
+                        $fam = $parts[0].Trim()
+                        $lim = $parts[1].Trim()
+                        $pct = [int]($parts[2] -replace '[^\d]', '')
+                        $rst = if ($parts.Count -ge 4) { $parts[3].Trim() } else { "" }
 
-                    if ($pInfo.Gemini5hPct -ne $null -or $pInfo.GeminiWkPct -ne $null) {
-                        Write-Host "Done (5h: $($pInfo.Gemini5hPct)%, Wk: $($pInfo.GeminiWkPct)%)" -ForegroundColor Green
-                    } else {
-                        $pInfo.ErrorMsg = "[!] No Data"
-                        Write-Host "No Data" -ForegroundColor DarkGray
+                        if ($fam -like "*Gemini*") {
+                            if ($lim -like "*Five Hour*") {
+                                $pInfo.Gemini5hPct = $pct
+                                $pInfo.Gemini5hReset = Format-AgyResetTime $rst
+                            } elseif ($lim -like "*Weekly*") {
+                                $pInfo.GeminiWkPct = $pct
+                                $pInfo.GeminiWkReset = Format-AgyResetTime $rst
+                            }
+                        } elseif ($fam -like "*Claude*") {
+                            if ($lim -like "*Five Hour*") { $pInfo.Claude5hPct = $pct }
+                            elseif ($lim -like "*Weekly*") { $pInfo.ClaudeWkPct = $pct }
+                        }
                     }
                 }
-
-                $diskCache[$cacheKey] = $pInfo
-                $sessionCache[$cacheKey] = $pInfo
-                $parsedUsage = $pInfo
             }
 
-            if ($parsedUsage.ErrorMsg) {
-                $tableRows += [PSCustomObject]@{
-                    Slot            = $slot
-                    Email           = $email
-                    '5h (Gemini)'   = $parsedUsage.ErrorMsg
-                    'Reset 5h'       = "-"
-                    'Weekly (Gemini)' = $parsedUsage.ErrorMsg
-                    'Reset Wk'       = "-"
-                    'Claude/GPT'    = "-"
-                }
-            } else {
-                $g5hStr = if ($parsedUsage.Gemini5hPct -ne $null) { Get-AgyProgressBar $parsedUsage.Gemini5hPct } else { "-" }
-                $gWkStr = if ($parsedUsage.GeminiWkPct -ne $null) { Get-AgyProgressBar $parsedUsage.GeminiWkPct } else { "-" }
-                $cStr   = if ($parsedUsage.Claude5hPct -ne $null) { Get-AgyProgressBar $parsedUsage.Claude5hPct } else { "-" }
-
-                $tableRows += [PSCustomObject]@{
-                    Slot            = $slot
-                    Email           = $email
-                    '5h (Gemini)'   = $g5hStr
-                    'Reset 5h'       = $parsedUsage.Gemini5hReset
-                    'Weekly (Gemini)' = $gWkStr
-                    'Reset Wk'       = $parsedUsage.GeminiWkReset
-                    'Claude/GPT'    = $cStr
+            if (-not $pInfo.ErrorMsg) {
+                if ($pInfo.Gemini5hPct -ne $null -or $pInfo.GeminiWkPct -ne $null) {
+                    Write-Host "Done (5h: $($pInfo.Gemini5hPct)%, Wk: $($pInfo.GeminiWkPct)%)" -ForegroundColor Green
+                } else {
+                    $pInfo.ErrorMsg = "[!] No Data"
+                    Write-Host "No Data" -ForegroundColor DarkGray
                 }
             }
+
+            $diskCache[$cacheKey] = $pInfo
+            $sessionCache[$cacheKey] = $pInfo
+            $parsedUsage = $pInfo
         }
 
-        # Save persistent disk cache
-        try {
-            $diskCache | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $cacheFile -Encoding UTF8 -Force
-        } catch {}
+        if ($parsedUsage.ErrorMsg) {
+            $tableRows += [PSCustomObject]@{
+                Slot              = $displaySlot
+                Email             = $email
+                '5h (Gemini)'     = $parsedUsage.ErrorMsg
+                'Reset 5h'        = "-"
+                'Weekly (Gemini)' = $parsedUsage.ErrorMsg
+                'Reset Wk'        = "-"
+                'Claude/GPT'      = "-"
+            }
+        } else {
+            $g5hStr = if ($parsedUsage.Gemini5hPct -ne $null) { Get-AgyProgressBar $parsedUsage.Gemini5hPct } else { "-" }
+            $gWkStr = if ($parsedUsage.GeminiWkPct -ne $null) { Get-AgyProgressBar $parsedUsage.GeminiWkPct } else { "-" }
+            $cStr   = if ($parsedUsage.Claude5hPct -ne $null) { Get-AgyProgressBar $parsedUsage.Claude5hPct } else { "-" }
 
-        Write-Host "`n==========================================================================================================" -ForegroundColor Cyan
-        Write-Host "                            Antigravity Accounts Usage & Quotas (agys -u)                                " -ForegroundColor Cyan
-        Write-Host "==========================================================================================================" -ForegroundColor Cyan
-        $tableRows | Format-Table -AutoSize
-        Write-Host "[Tip] Data cached for 5 mins. Use 'agys usage -f' to force reload, or 'agys usage <N>' to test a single slot.`n" -ForegroundColor DarkGray
-    } finally {
-        if ($origCred) {
-            [AgyCredVault]::Write('gemini:antigravity', 'antigravity', $origCred) | Out-Null
+            $tableRows += [PSCustomObject]@{
+                Slot              = $displaySlot
+                Email             = $email
+                '5h (Gemini)'     = $g5hStr
+                'Reset 5h'        = $parsedUsage.Gemini5hReset
+                'Weekly (Gemini)' = $gWkStr
+                'Reset Wk'        = $parsedUsage.GeminiWkReset
+                'Claude/GPT'      = $cStr
+            }
         }
     }
+
+    # Save persistent disk cache
+    try {
+        $diskCache | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $cacheFile -Encoding UTF8 -Force
+    } catch {}
+
+    Write-Host "`n==========================================================================================================" -ForegroundColor Cyan
+    Write-Host "                            Antigravity Accounts Usage & Quotas (agys -u)                                " -ForegroundColor Cyan
+    Write-Host "==========================================================================================================" -ForegroundColor Cyan
+    $tableRows | Format-Table -AutoSize
+    Write-Host "[Tip] Data cached for 5 mins. Use 'agys usage -f' to force reload, or 'agys usage <N>' to test a single slot.`n" -ForegroundColor DarkGray
 }
 
 function Get-AgySessionList {
@@ -884,10 +814,12 @@ function Get-AgySessionList {
     # Resolve account emails (display only — never prints token contents)
     $slotEmails = @{}
     try {
-        $activeCred = [AgyCredVault]::Read('gemini:antigravity')
-        if (-not [string]::IsNullOrWhiteSpace($activeCred)) {
-            $mainEmail = Get-AgyTokenEmail $activeCred
-            if ($mainEmail) { $slotEmails['agy'] = $mainEmail }
+        $mainCreds = Get-AgySlotCredentials -SlotName 'main'
+        if ($mainCreds.Email) {
+            $slotEmails['agy'] = $mainCreds.Email
+        } else {
+            $livePreview = Read-AgyLiveCredSnapshot
+            if ($livePreview.Email) { $slotEmails['agy'] = $livePreview.Email }
         }
     } catch {}
     if (-not $slotEmails.ContainsKey('agy')) { $slotEmails['agy'] = '(default)' }
@@ -914,16 +846,8 @@ function Get-AgySessionList {
                 $summaryDb = Join-Path $slotCliDir "conversation_summaries.db"
                 if (Test-Path -LiteralPath $summaryDb) { $summaryDbs += $summaryDb }
 
-                $email = '-'
-                $tokPath = Join-Path $_.FullName "token.json"
-                if (-not (Test-Path -LiteralPath $tokPath)) {
-                    $tokPath = Join-Path $realUserProfile ".gemini\tokens\$slotName.token"
-                }
-                if (Test-Path -LiteralPath $tokPath) {
-                    $rawTok = Get-Content -LiteralPath $tokPath -Raw -ErrorAction SilentlyContinue
-                    $parsedEmail = Get-AgyTokenEmail $rawTok
-                    if ($parsedEmail) { $email = $parsedEmail }
-                }
+                $slotCreds = Get-AgySlotCredentials -SlotName $slotName
+                $email = if ($slotCreds.Email) { $slotCreds.Email } else { '-' }
                 $slotEmails[$slotName] = $email
 
                 if ((-not $normalizedFilter -or $normalizedFilter -eq $slotName) -and (Test-Path -LiteralPath $convDir)) {
@@ -1083,7 +1007,7 @@ sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
     $selected = $shown[$parsedNum - 1]
     Write-Host "Resuming [$($selected.Slot) | $($selected.Email)] $($selected.Title) ..." -ForegroundColor Green
     if ($null -eq $selected.Index) {
-        & agy.exe -r $selected.SessionId
+        Invoke-AgyIsolatedSlot -SlotName 'main' -ArgsList @('-r', $selected.SessionId)
     } else {
         Invoke-AgyInstance -Index $selected.Index -ArgsList @('-r', $selected.SessionId)
     }
@@ -1142,7 +1066,7 @@ function global:agys {
         foreach ($arg in $checkList) {
             if ($arg -in @('-f', '--force', 'force', '-r', '--refresh', 'refresh')) {
                 $forceRefresh = $true
-            } elseif ($arg -match '^\d+$' -or $arg -match '^agy\d+$') {
+            } elseif ($arg -match '^(main|default|agy|\d+|agy\d+)$') {
                 $slotTarget = $arg
             }
         }
@@ -1155,21 +1079,32 @@ function global:agys {
         return
     }
 
-    if ($Action -in @('login', 'auth', 'reauth') -and $Target -match '^\d+$') {
-        Invoke-AgyInstance -Index ([int]$Target) -ArgsList @('login')
-        return
+    if ($Action -in @('login', 'auth', 'reauth')) {
+        if ($Target -match '^\d+$') {
+            Invoke-AgyInstance -Index ([int]$Target) -ArgsList @('login')
+            return
+        } elseif ($Target -match '^(main|default|agy)$') {
+            Invoke-AgyIsolatedSlot -SlotName 'main' -ArgsList @('login')
+            return
+        }
     }
 
-    if ($Action -in @('logout', 'clear', 'reset') -and $Target -match '^\d+$') {
-        Invoke-AgyInstance -Index ([int]$Target) -ArgsList @('logout')
-        return
+    if ($Action -in @('logout', 'clear', 'reset')) {
+        if ($Target -match '^\d+$') {
+            Invoke-AgyInstance -Index ([int]$Target) -ArgsList @('logout')
+            return
+        } elseif ($Target -match '^(main|default|agy)$') {
+            Invoke-AgyIsolatedSlot -SlotName 'main' -ArgsList @('logout')
+            return
+        }
     }
 
     if ($Action -in @('rm', 'remove', 'delete') -and $Target -match '^\d+$') {
         $idx = [int]$Target
-        $realUserProfile = [Environment]::GetFolderPath('UserProfile')
+        $realUserProfile = Get-AgyRealUserProfile
         $instDir = Join-Path $realUserProfile ".gemini\instances\agy$idx"
         $tokenFile = Join-Path $realUserProfile ".gemini\tokens\agy$idx.token"
+        $unifiedTokenFile = Join-Path $realUserProfile ".gemini\tokens\agy$idx.unified.token"
 
         if (Test-Path -LiteralPath $instDir) {
             Remove-Item -LiteralPath $instDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1177,7 +1112,11 @@ function global:agys {
         }
         if (Test-Path -LiteralPath $tokenFile) {
             Remove-Item -LiteralPath $tokenFile -Force -ErrorAction SilentlyContinue
-            Write-Host "[agy$idx] Token file removed." -ForegroundColor Green
+            Write-Host "[agy$idx] Legacy token file removed." -ForegroundColor Green
+        }
+        if (Test-Path -LiteralPath $unifiedTokenFile) {
+            Remove-Item -LiteralPath $unifiedTokenFile -Force -ErrorAction SilentlyContinue
+            Write-Host "[agy$idx] Unified token file removed." -ForegroundColor Green
         }
         return
     }
